@@ -39,6 +39,7 @@ import sys
 import tempfile
 from typing import Callable, Iterator, Sequence
 
+from . import resilience
 from .js_tokens import Token, strip_comments, tokens
 
 __all__ = [
@@ -1680,7 +1681,7 @@ def _write_atomic(path: Path, data: bytes) -> None:
             os.chmod(temporary, stat.S_IMODE(os.stat(path).st_mode))
         except OSError:
             pass
-        os.replace(temporary, path)
+        resilience.replace_file(temporary, path)
     except BaseException:
         try:
             os.unlink(temporary)
