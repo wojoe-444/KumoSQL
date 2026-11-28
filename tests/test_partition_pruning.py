@@ -119,7 +119,6 @@ DOES_NOT_PRUNE = [
     (DATE, "FORMAT_DATE('%Y%m%d', d) = '20240101'", "function"),
     (DATE, "FORMAT_DATE('%Y-%m', d) = '2024-01'", "function"),
     (TS, "FORMAT_TIMESTAMP('%Y-%m-%d %H', ts) = '2024-03-30 12'", "function"),
-    (TS, "FORMAT_TIMESTAMP('%F', ts, 'Asia/Tokyo') = '2024-03-30'", "function"),
     (DATE, "EXTRACT(MONTH FROM d) = 11", "function"),
     (TS, "EXTRACT(HOUR FROM ts) = 12", "function"),
     (DATE, "UNIX_DATE(d) = 19723", "function"),
@@ -247,7 +246,8 @@ def test_a_masked_dataform_expression_is_never_a_finding():
 
 def test_a_shape_nothing_settles_is_a_gap():
     for spec, text in ((TS, "MY_UDF(ts) = 1"), (DATETIME, "DATETIME_TRUNC(dt, DAY) = DATETIME '2024-01-01 00:00:00'"),
-                       (TS, "CAST(ts AS DATETIME) = DATETIME '2024-01-01 00:00:00'"), (DATE, "d = MY_UDF(1)")):
+                       (TS, "CAST(ts AS DATETIME) = DATETIME '2024-01-01 00:00:00'"), (DATE, "d = MY_UDF(1)"),
+                       (TS, "FORMAT_TIMESTAMP('%F', ts, 'Asia/Tokyo') = '2024-03-30'")):
         issues, gaps = judge(f"SELECT * FROM ds.events WHERE {text}", spec)
         assert issues == [] and len(gaps) == 1 and "neither BigQuery's documentation nor a dry run" in gaps[0][1], text
 
@@ -304,6 +304,8 @@ REWRITES = [
     (TS, "CURRENT_TIMESTAMP() < ts + INTERVAL 1 DAY", "ts > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 1 DAY)"),
     (TS, "ts - INTERVAL 2 HOUR <= TIMESTAMP '2024-01-01 00:00:00'", "ts <= TIMESTAMP_ADD(TIMESTAMP '2024-01-01 00:00:00', INTERVAL 2 HOUR)"),
     (DATE, "d + INTERVAL 1 DAY > DATETIME '2024-01-01 00:00:00'", "d > DATETIME_SUB(DATETIME '2024-01-01 00:00:00', INTERVAL 1 DAY)"),
+    (DATE, "d + INTERVAL 1 WEEK > DATE '2024-02-29'", "d > DATE_SUB(DATE '2024-02-29', INTERVAL 1 WEEK)"),
+    (DATE, "d + INTERVAL 1 HOUR > DATETIME '2024-02-29 00:00:00'", "d > DATETIME_SUB(DATETIME '2024-02-29 00:00:00', INTERVAL 1 HOUR)"),
     (RANGE, "customer_id + 1 BETWEEN 30 AND 50", "customer_id BETWEEN 29 AND 49"),
     (RANGE, "customer_id - 5 = 10", "customer_id = 15"),
 ]
@@ -326,6 +328,13 @@ NO_REWRITE = [
     (TS, "ts * 2 > TIMESTAMP '2024-01-01'"),
     (TS, "TIMESTAMP '2024-01-01' - ts > INTERVAL 1 DAY"),
     (DATE, "d + INTERVAL 1 DAY > '2024-01-01'"),
+    # a month or a year has no fixed length: d + 1 MONTH > c and d > c - 1 MONTH differ at month ends (and TIMESTAMP_SUB
+    # takes no MONTH); DATE_SUB takes no HOUR; a computed amount leaves a non-constant on the other side
+    (TS, "ts + INTERVAL 1 MONTH > TIMESTAMP '2024-03-01'"),
+    (DATE, "d + INTERVAL 1 MONTH > DATE '2024-02-29'"),
+    (DATE, "d - INTERVAL 1 YEAR < DATETIME '2024-02-29 00:00:00'"),
+    (DATE, "d + INTERVAL 1 HOUR > DATE '2024-02-29'"),
+    (TS, "ts + INTERVAL lag_days DAY > CURRENT_TIMESTAMP()"),
     (DATE, "d = (SELECT MAX(d) FROM ds.loads)"),
 ]
 

@@ -86,6 +86,8 @@ _SUPPORTED = (exp.DateAdd, exp.DateSub, exp.DateDiff, exp.DateTrunc, exp.Timesta
 _UNSUPPORTED = (exp.String, exp.TsOrDsToDatetime, exp.Coalesce, exp.UnixDate, exp.UnixSeconds)
 _FLIP = {exp.LT: exp.GT, exp.LTE: exp.GTE, exp.GT: exp.LT, exp.GTE: exp.LTE, exp.EQ: exp.EQ, exp.NEQ: exp.NEQ}
 _ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+#: interval units of a fixed length, the only ones an arithmetic rewrite moves to the other side (TIMESTAMP_SUB takes these)
+_FIXED_UNITS = frozenset({"MICROSECOND", "MILLISECOND", "SECOND", "MINUTE", "HOUR", "DAY"})
 #: the loader's placeholder for a masked Dataform expression (``${...}``): whatever it compiles to is not known here
 _TEMPLATE = re.compile(r"__sqlx_token_\d+__")
 
@@ -525,9 +527,12 @@ def _layer(node: exp.Expression, child: exp.Expression, scan: _Scan) -> tuple[st
         fmt = node.args.get("format")
         spec = fmt.name if isinstance(fmt, exp.Literal) else None
         if name == "FORMAT_TIMESTAMP":
-            if node.args.get("zone") is None and spec in _FORMATS:
+            if spec not in _FORMATS:
+                return "function", f"FORMAT_TIMESTAMP with {spec!r}" if spec else name
+            if node.args.get("zone") is None:
                 return "supported", name
-            return "function", f"FORMAT_TIMESTAMP with {spec!r}" if spec else name
+            # a listed format with a constant time zone: the page's wording would keep it, no dry run here measured it
+            return "unknown", "FORMAT_TIMESTAMP with a time zone"
         if name == "FORMAT_DATE":
             return "function", "FORMAT_DATE"  # not on the page's list; measured: no pruning with '%Y%m%d', '%Y-%m-%d', '%Y-%m'
         return "unknown", name
@@ -822,15 +827,24 @@ def _arithmetic_rewrite(node: exp.Expression, side: _Side, scan: _Scan) -> str |
             return None
         moved = [str(int(v.name) - step if adding else int(v.name) + step) for v in values]
         return _emit(column, op, moved)
-    if not isinstance(shift, exp.Interval):
-        return None
+    if not isinstance(shift, exp.Interval) or not isinstance(shift.this, exp.Literal) or not shift.name.lstrip("-").isdigit():
+        return None  # a computed amount would leave a non-constant on the other side, which does not prune either
+    unit = shift.args.get("unit")
+    unit = unit.name.upper() if isinstance(unit, exp.Var) else ""
     interval = _text(shift)
-    if kind == "TIMESTAMP":
+    if kind == "TIMESTAMP" and unit in _FIXED_UNITS:
         function = "TIMESTAMP_SUB" if adding else "TIMESTAMP_ADD"
     elif kind == "DATE" and all(isinstance(v, exp.Cast) and v.to.sql(dialect="bigquery").upper() in ("DATE", "DATETIME") for v in values):
-        function = ("DATE_SUB" if adding else "DATE_ADD") if all(v.to.sql(dialect="bigquery").upper() == "DATE" for v in values) else ("DATETIME_SUB" if adding else "DATETIME_ADD")
+        if all(v.to.sql(dialect="bigquery").upper() == "DATE" for v in values):
+            if unit not in ("DAY", "WEEK"):
+                return None  # DATE_SUB takes no unit below a day
+            function = "DATE_SUB" if adding else "DATE_ADD"
+        elif unit in _FIXED_UNITS or unit == "WEEK":
+            function = "DATETIME_SUB" if adding else "DATETIME_ADD"
+        else:
+            return None
     else:
-        return None
+        return None  # MONTH, QUARTER, YEAR: months differ in length, so moving the shift to the constant changes the rows
     moved = [f"{function}({_literal_text(v)}, {interval})" for v in values]
     return _emit(column, op, moved)
 

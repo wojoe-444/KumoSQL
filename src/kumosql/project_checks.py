@@ -10,18 +10,18 @@ table metadata when the server has them):
 * ``declared_in_several_datasets``: one table name declared in two or more datasets. A one-argument ``ref("name")`` to it is
   ambiguous; Dataform needs the dataset too.
 * ``defined_twice``: two files that publish the same table (the loader kept the later one).
-* ``ratio_reaggregated``: a model that averages or sums a ratio computed upstream (in another model, a CTE or a subquery),
-  where the grain changes. A caution, not an error: the right roll-up is ``SUM(numerator) / SUM(denominator)``, and the
-  example line names it when lineage finds both parts (:mod:`kumosql.ratio_check`).
-* ``definition_conflicts``: one column name (a business term such as ``revenue``) that models, or Malloy fields of the same
-  name, define differently: different aggregates, filters, constants or source columns (:mod:`kumosql.definition_conflicts`).
-  Pass-throughs of the same column and key-like names are not findings.
 * ``partition_not_pruned``: a model that filters a partitioned table in a way BigQuery cannot prune with
   (``CAST(d AS STRING) IN (...)``, a function or arithmetic on the column, a subquery, an ``OR`` with another column), so
   every run reads the whole table. ``partition_filter_required``: the same for a table that requires a partition filter,
   which BigQuery refuses to run. The partitioning is the repository's (``partitionBy``, ``requirePartitionFilter`` in a
   model's config) and, when the server has them, the schema snapshot's and the saved BigQuery table metadata's; a table
   whose partitioning none of them gives is not judged (:mod:`kumosql.partition_pruning`).
+* ``ratio_reaggregated``: a model that averages or sums a ratio computed upstream (in another model, a CTE or a subquery),
+  where the grain changes. A caution, not an error: the right roll-up is ``SUM(numerator) / SUM(denominator)``, and the
+  example line names it when lineage finds both parts (:mod:`kumosql.ratio_check`).
+* ``definition_conflicts``: one column name (a business term such as ``revenue``) that models, or Malloy fields of the same
+  name, define differently: different aggregates, filters, constants or source columns (:mod:`kumosql.definition_conflicts`).
+  Pass-throughs of the same column and key-like names are not findings.
 
 Identical declarations repeated are one table (the loader folds them), so they are not a finding. The same findings are one
 line in ``describe_table`` for the table concerned and a note in ``check_query`` when the draft reads such a table.
@@ -38,8 +38,9 @@ from .mcp_answers import Answer, ToolError, clip, offset_wanted, tool
 from .mcp_session import Session
 
 EXAMPLES = 3
-#: the most bytes of examples one check lists, so that a long list still leaves room for the counts and the fix
-EXAMPLE_BYTES = 800
+#: the most bytes of examples one check lists, so that a long list still leaves room for the counts, the fix and the names of
+#: every check in ``checked`` within the 2,000-byte answer (only ``check=...`` lists more than ``EXAMPLES``, so only it is cut)
+EXAMPLE_BYTES = 700
 
 #: check code -> (what it means, how to fix it)
 CHECKS = {
@@ -59,14 +60,6 @@ CHECKS = {
         "two files publish the same table",
         "Give one of the files another name or schema; only one definition is kept.",
     ),
-    "ratio_reaggregated": (
-        "model averages or sums a ratio computed upstream (a caution)",
-        "Sum the numerator and the denominator at the new grain, then divide: SUM(numerator) / SUM(denominator), not an AVG or SUM of the ratio.",
-    ),
-    "definition_conflicts": (
-        "column name is defined differently in several models",
-        "Rename the columns that mean something else (revenue_paid), or share one definition; find_existing term=NAME shows how they differ.",
-    ),
     "partition_filter_required": (
         "model reads a table that requires a partition filter without one BigQuery accepts",
         "Filter the partition column with constants (column >= DATE '...'); check_query on the model's SQL names the rewrite.",
@@ -74,6 +67,14 @@ CHECKS = {
     "partition_not_pruned": (
         "model filters a partitioned table in a way BigQuery cannot prune",
         "Compare the partition column itself (or through DATE, DATE_TRUNC, TIMESTAMP_TRUNC) with constants; check_query on the model's SQL names the rewrite.",
+    ),
+    "ratio_reaggregated": (
+        "model averages or sums a ratio computed upstream (a caution)",
+        "Sum the numerator and the denominator at the new grain, then divide: SUM(numerator) / SUM(denominator), not an AVG or SUM of the ratio.",
+    ),
+    "definition_conflicts": (
+        "column name is defined differently in several models",
+        "Rename the columns that mean something else (revenue_paid), or share one definition; find_existing term=NAME shows how they differ.",
     ),
 }
 
@@ -235,9 +236,9 @@ def draft_notes(session: Session, keys: set[str]) -> list[tuple[str, str]]:
     "Check the project for repository problems",
     "What is wrong with the repository itself, before any warehouse is asked? Static checks on the loaded project: a name both "
     "declared as a source and built as a model, a disabled model that enabled models read, a table name declared in several "
-    "datasets, two files that publish one table, a model that averages or sums an upstream ratio (a caution), one column name "
-    "(such as revenue) that models define differently, a model whose filter on a partitioned table BigQuery cannot prune with "
-    "(or refuses, when the table requires a partition filter). Counts per check with three examples and the fix. It never "
+    "datasets, two files that publish one table, a model whose filter on a partitioned table BigQuery cannot prune with (or "
+    "refuses, when the table requires a partition filter), a model that averages or sums an upstream ratio (a caution), one "
+    "column name (such as revenue) that models define differently. Counts per check with three examples and the fix. It never "
     "reads the warehouse, so whether tables exist or are stale there is not checked.",
     {"check": {"type": "string", "enum": list(CHECKS), "description": "Only this check's findings (the examples then list as many as fit)."}},
 )

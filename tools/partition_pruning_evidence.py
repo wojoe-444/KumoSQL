@@ -50,7 +50,8 @@ D1, D2 = "DATE '2026-11-20'", "DATE '2026-11-21'"
 T1, T2 = "TIMESTAMP '2024-03-30 12:00:00'", "TIMESTAMP '2024-03-31 12:00:00'"
 
 #: ``(id, table, rule, documented, where-clause or full SQL)``. ``documented`` is what Google's page says: ``prunes``,
-#: ``full_scan``, or ``None`` when the page does not say. A full statement uses ``{t}`` for the table.
+#: ``full_scan``, or ``None`` when the page does not say. The page's examples of a dynamic value all read a table, so a
+#: subquery with no FROM and ``IN (SELECT ...)`` count as not said. A full statement uses ``{t}`` for the table.
 CASES: list[tuple[str, str, str, str | None, str]] = [
     # direct comparisons with constants
     ("d_eq", "date", "direct", "prunes", f"refresh_date = {D1}"),
@@ -104,11 +105,11 @@ CASES: list[tuple[str, str, str, str | None, str]] = [
     ("t_plus_interval", "timestamp", "arithmetic", "full_scan", "datehour + INTERVAL 1 DAY > TIMESTAMP '2024-12-30'"),
     ("d_plus_interval", "date", "arithmetic", "full_scan", "refresh_date + INTERVAL 1 DAY > DATETIME '2026-11-20 00:00:00'"),
     # a value that is not constant
-    ("d_scalar_subquery", "date", "dynamic_value", "full_scan", f"refresh_date = (SELECT {D1})"),
-    ("d_in_subquery", "date", "dynamic_value", "full_scan", f"refresh_date IN (SELECT {D1})"),
+    ("d_scalar_subquery", "date", "dynamic_value", None, f"refresh_date = (SELECT {D1})"),
+    ("d_in_subquery", "date", "dynamic_value", None, f"refresh_date IN (SELECT {D1})"),
     ("d_other_column", "date", "dynamic_value", "full_scan", "refresh_date >= week"),
-    ("t_scalar_subquery", "timestamp", "dynamic_value", "full_scan", f"datehour = (SELECT {T1})"),
-    ("t_in_subquery", "timestamp", "dynamic_value", "full_scan", f"datehour IN (SELECT {T1})"),
+    ("t_scalar_subquery", "timestamp", "dynamic_value", None, f"datehour = (SELECT {T1})"),
+    ("t_in_subquery", "timestamp", "dynamic_value", None, f"datehour IN (SELECT {T1})"),
     # OR
     ("d_or_other", "date", "or_other_column", "full_scan", f"refresh_date = {D1} OR term = 'x'"),
     ("d_or_same", "date", "or_other_column", None, f"refresh_date = {D1} OR refresh_date = {D2}"),
