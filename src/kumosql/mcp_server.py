@@ -12,6 +12,7 @@ with ``run=true``, under the byte cap). An answer quotes names, SQL and table va
 Tools: ``describe_table``, ``trace_column``, ``impact``, ``find_existing`` (:mod:`kumosql.mcp_tools`), ``find_tables``
 (:mod:`kumosql.mcp_find`), ``compare_queries`` (:mod:`kumosql.mcp_compare`), ``check_query`` (:mod:`kumosql.mcp_preflight`)
 ``profile_table`` (:mod:`kumosql.mcp_profile`), ``join_profile`` (:mod:`kumosql.mcp_join_profile`) and ``list_tables`` (:mod:`kumosql.mcp_list`), ``clean_query`` (:mod:`kumosql.mcp_clean`) ``project_checks`` (:mod:`kumosql.project_checks`) ``rows_filtered`` (:mod:`kumosql.mcp_rows`), ``deployed_status`` (:mod:`kumosql.mcp_deployed`), ``check_malloy`` (:mod:`kumosql.malloy_check`),
+``crosswalk_lookup``, ``rules_list`` and ``reconcile_summary`` (:mod:`kumosql.mcp_reconcile`, which read saved files and never run a query),
 and the asset-index questions ``writers``, ``readers``, ``freshness``, ``owner``, ``where_defined`` and ``references`` (:mod:`kumosql.mcp_assets`),
 which read ``--asset-index FILE`` read-only and answer with no project loaded. A new tool is one
 function registered with :func:`kumosql.mcp_answers.tool` in a module listed in ``TOOL_MODULES``.
@@ -36,12 +37,12 @@ from .mcp_session import Session, load_project, parse_assumed_grain
 from .schema_snapshot import SchemaSnapshotError, check_schema_snapshot
 
 #: modules that register tools; each workstream adds its own here
-TOOL_MODULES = ("kumosql.mcp_tools", "kumosql.mcp_find", "kumosql.mcp_compare", "kumosql.mcp_preflight", "kumosql.mcp_profile", "kumosql.mcp_list", "kumosql.mcp_clean", "kumosql.project_checks", "kumosql.mcp_join_profile", "kumosql.mcp_rows", "kumosql.mcp_deployed", "kumosql.mcp_assets", "kumosql.malloy_check")
+TOOL_MODULES = ("kumosql.mcp_tools", "kumosql.mcp_find", "kumosql.mcp_compare", "kumosql.mcp_preflight", "kumosql.mcp_profile", "kumosql.mcp_list", "kumosql.mcp_clean", "kumosql.project_checks", "kumosql.mcp_join_profile", "kumosql.mcp_rows", "kumosql.mcp_deployed", "kumosql.mcp_assets", "kumosql.malloy_check", "kumosql.mcp_reconcile")
 
 INSTRUCTIONS = (
     "Questions about one loaded data project, one small answer per call (about 2 KB). "
     "describe_table: what is this table (grain, rows kept, columns, who reads it). "
-    "trace_column: where a column's values come from and which rows reach it. "
+    "trace_column: where a column's values come from and which rows reach it, hop by hop (expression, grain, the scheduled job and step, where it stops). "
     "impact: what breaks if a column or table changes. "
     "find_existing: does a table for this already exist, or one to roll up (expression=...: which models compute this SQL expression or CASE ladder, as copies and variants; term=...: every definition of one column name, such as revenue, and how they differ). "
     "find_tables: which table should I use for a need described in words (has_columns=[A, B]: which tables or views carry both keys). "
@@ -59,6 +60,9 @@ INSTRUCTIONS = (
     "a column, and every place a table is named; each names the job history it could not see. People in job history are pseudonymised unless the server "
     "was started with --principals show. "
     "check_malloy: is a Malloy model's primary_key the grain of its table, and does each join_one match one row (contradicted, unconfirmed or confirmed by the evidence held; structural problems too). "
+    "crosswalk_lookup: which column of an old table is which column of a new one (saved equal, differs and missing entries). "
+    "rules_list: the known-difference rules that explain rows two tables disagree on (--rules files). "
+    "reconcile_summary: a saved reconciliation summed up (matched, explained, unexplained rows by kind and column); it reads saved results and never runs a query. "
     "Every answer states what it could not determine and why, and names a next step; "
     "'more' says which argument (offset, max_bytes) returns the rest. "
     "All tools are read-only of your project. None makes a network call unless asked: check_query with dry_run=true and profile_table or join_profile with "
@@ -72,6 +76,13 @@ def load_tools() -> dict[str, mcp_answers.Tool]:
     for module in TOOL_MODULES:
         importlib.import_module(module)
     return mcp_answers.REGISTRY
+
+
+def listed(tools: dict[str, mcp_answers.Tool]) -> list[mcp_answers.Tool]:
+    """The tools in the order of ``TOOL_MODULES``, then the order each module registers them, whichever module was imported first."""
+
+    rank = {name: number for number, name in enumerate(TOOL_MODULES)}
+    return sorted(tools.values(), key=lambda tool: rank.get(getattr(tool.run, "__module__", ""), len(rank)))
 
 
 class AgentServer(profile_mcp.Server):
@@ -91,7 +102,7 @@ class AgentServer(profile_mcp.Server):
 
     def dispatch(self, method: str, params: object) -> dict:
         if method == "tools/list":
-            return {"tools": [tool.definition() for tool in self.tools.values()]}
+            return {"tools": [tool.definition() for tool in listed(self.tools)]}
         if method == "tools/call":
             return self.call(params)
         return super().dispatch(method, params)
@@ -178,6 +189,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--principals", choices=("show", "redact", "hide"), default="redact",
                         help="how job-history principals appear in answers (default redact: people as pseudonyms with their domain, service "
                         "accounts in full; show: as stored in the index; hide: counts by project only)")
+    parser.add_argument(
+        "--rules",
+        type=Path,
+        action="append",
+        metavar="PATH",
+        help="A known-difference rules file of python -m kumosql reconcile (.yml, .yaml, .json), or a folder of them, for rules_list "
+        "and crosswalk_lookup. Repeatable; read again on every call, never written.",
+    )
+    parser.add_argument(
+        "--reconcile-results",
+        type=Path,
+        action="append",
+        metavar="PATH",
+        help="A result of python -m kumosql reconcile or rules check saved with -o FILE (.json), or a folder of them, for "
+        "reconcile_summary. Repeatable; read again on every call, never written, and nothing is run.",
+    )
     parser.add_argument("--profiles", type=Path, help="folder of saved data profiles (default: data-profiles in the KumoSQL data folder)")
     parser.add_argument("--cache-dir", type=Path, help="folder where the analysed index is saved so the next start is warm (default: the per-user cache folder, outside the project)")
     parser.add_argument("--no-cache", action="store_true", help="do not save or read the analysed index")
@@ -231,6 +258,11 @@ def main(argv: list[str] | None = None) -> int:
                 load_job_sql(path)  # fail at start, not as a gap in every answer
             except JobSqlError as exc:
                 parser.error(f"--job-sql: {exc}")
+    from .mcp_reconcile import start_problem
+
+    problem = start_problem(args.rules or (), args.reconcile_results or ())
+    if problem is not None:
+        parser.error(problem)  # fail at start, not as a gap in every answer
     loader = (
         (lambda: load_project(root, args.source_schema, args.column_attributes, args.docs or (), job_sql, args.fetch_views_billed))
         if root else None
@@ -246,6 +278,8 @@ def main(argv: list[str] | None = None) -> int:
         malloy=args.malloy or (),
         asset_index=args.asset_index,
         principals=args.principals,
+        rules=args.rules or (),
+        reconcile_results=args.reconcile_results or (),
     )
     server = AgentServer(session)
     if loader is not None:

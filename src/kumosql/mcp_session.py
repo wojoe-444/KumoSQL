@@ -111,8 +111,13 @@ class Session:
         malloy: Sequence[Path] = (),
         asset_index: "Path | AssetIndex | None" = None,
         principals: str = "redact",
+        rules: Sequence[Path] = (),
+        reconcile_results: Sequence[Path] = (),
     ) -> None:
         self._assume_grain = dict(assume_grain or {})
+        #: known-difference rules files and saved reconcile results (``--rules``, ``--reconcile-results``): files or
+        #: folders, read again on every call that needs them (:mod:`kumosql.mcp_reconcile`), never written
+        self.rules_paths, self.reconcile_paths = tuple(Path(p) for p in rules), tuple(Path(p) for p in reconcile_results)
         #: a file of column types (``--schema-snapshot``) or an already loaded snapshot; read on first use, never fetched
         self._snapshot_source = schema_snapshot
         #: why the snapshot could not be read, when it could not

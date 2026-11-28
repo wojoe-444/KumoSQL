@@ -512,6 +512,8 @@ class Index:
                 boundary=self.session._boundary_source,
                 docs=self.session._docs,
                 malloy=self.session._malloy,
+                rules=self.session.rules_paths,
+                reconcile_results=self.session.reconcile_paths,
             )
             fresh.trace_memo_factory = self.new_memo
             fresh.load_memo_factory = self.new_load_memo

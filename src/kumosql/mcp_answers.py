@@ -62,6 +62,9 @@ class Listing:
     #: extra detail the answer is complete without (``facts``): cut before every other list, and when cut to nothing left out
     #: with no ``_shown`` note, so it never pushes a finding or an unknown out of a full answer
     optional: bool = False
+    #: detail that gives way to the answer's other lists (``trace_column``'s ``hops``): cut after the optional lists and
+    #: before the plain ones, but, unlike an optional list, always with its ``_shown`` note and the ``more`` hint
+    cut_first: bool = False
 
     def __post_init__(self) -> None:
         if self.total is None:
@@ -75,9 +78,9 @@ class Answer:
     counts: dict[str, Any] = field(default_factory=dict)
     lists: dict[str, Listing] = field(default_factory=dict)
 
-    def add_list(self, name: str, items: list, *, total: int | None = None, offset: int = 0, primary: bool = False, keep: int = 0, unit: Callable[[Any], tuple[int, int]] | None = None, unit_name: str = "items", optional: bool = False) -> None:
+    def add_list(self, name: str, items: list, *, total: int | None = None, offset: int = 0, primary: bool = False, keep: int = 0, unit: Callable[[Any], tuple[int, int]] | None = None, unit_name: str = "items", optional: bool = False, cut_first: bool = False) -> None:
         if items or total:
-            self.lists[name] = Listing(list(items), total, offset, primary, keep, unit, unit_name, optional)
+            self.lists[name] = Listing(list(items), total, offset, primary, keep, unit, unit_name, optional, cut_first)
 
     def unknown(self, what: str, reason: str) -> None:
         """Something the tool could not determine. It stays in the answer, with its reason."""
@@ -135,6 +138,7 @@ def render(answer: Answer, *, max_bytes: int = DEFAULT_BYTES) -> dict:
     while size(build()) > max_bytes:
         # cut the plain lists first; unknowns and next steps go only when nothing else is left to cut
         candidates = [name for name, listing in answer.lists.items() if shown[name] > 0 and listing.optional]
+        candidates = candidates or [name for name, listing in answer.lists.items() if shown[name] > 0 and listing.cut_first and not listing.keep]
         candidates = candidates or [name for name, listing in answer.lists.items() if shown[name] > 0 and not listing.keep]
         candidates = candidates or [name for name, listing in answer.lists.items() if shown[name] > listing.keep]
         if not candidates:
