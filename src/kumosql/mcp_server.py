@@ -11,7 +11,9 @@ with ``run=true``, under the byte cap). An answer quotes names, SQL and table va
 
 Tools: ``describe_table``, ``trace_column``, ``impact``, ``find_existing`` (:mod:`kumosql.mcp_tools`), ``find_tables``
 (:mod:`kumosql.mcp_find`), ``compare_queries`` (:mod:`kumosql.mcp_compare`), ``check_query`` (:mod:`kumosql.mcp_preflight`)
-``profile_table`` (:mod:`kumosql.mcp_profile`), ``join_profile`` (:mod:`kumosql.mcp_join_profile`) and ``list_tables`` (:mod:`kumosql.mcp_list`), ``clean_query`` (:mod:`kumosql.mcp_clean`) ``project_checks`` (:mod:`kumosql.project_checks`) ``rows_filtered`` (:mod:`kumosql.mcp_rows`) and ``deployed_status`` (:mod:`kumosql.mcp_deployed`). A new tool is one
+``profile_table`` (:mod:`kumosql.mcp_profile`), ``join_profile`` (:mod:`kumosql.mcp_join_profile`) and ``list_tables`` (:mod:`kumosql.mcp_list`), ``clean_query`` (:mod:`kumosql.mcp_clean`) ``project_checks`` (:mod:`kumosql.project_checks`) ``rows_filtered`` (:mod:`kumosql.mcp_rows`) and ``deployed_status`` (:mod:`kumosql.mcp_deployed`),
+and the asset-index questions ``writers``, ``readers``, ``freshness``, ``owner``, ``where_defined`` and ``references`` (:mod:`kumosql.mcp_assets`),
+which read ``--asset-index FILE`` read-only and answer with no project loaded. A new tool is one
 function registered with :func:`kumosql.mcp_answers.tool` in a module listed in ``TOOL_MODULES``.
 
 The index is built in a background thread and saved (:mod:`kumosql.mcp_cache`): a second start replays it, a call while it is
@@ -34,7 +36,7 @@ from .mcp_session import Session, load_project, parse_assumed_grain
 from .schema_snapshot import SchemaSnapshotError, check_schema_snapshot
 
 #: modules that register tools; each workstream adds its own here
-TOOL_MODULES = ("kumosql.mcp_tools", "kumosql.mcp_find", "kumosql.mcp_compare", "kumosql.mcp_preflight", "kumosql.mcp_profile", "kumosql.mcp_list", "kumosql.mcp_clean", "kumosql.project_checks", "kumosql.mcp_join_profile", "kumosql.mcp_rows", "kumosql.mcp_deployed")
+TOOL_MODULES = ("kumosql.mcp_tools", "kumosql.mcp_find", "kumosql.mcp_compare", "kumosql.mcp_preflight", "kumosql.mcp_profile", "kumosql.mcp_list", "kumosql.mcp_clean", "kumosql.project_checks", "kumosql.mcp_join_profile", "kumosql.mcp_rows", "kumosql.mcp_deployed", "kumosql.mcp_assets")
 
 INSTRUCTIONS = (
     "Questions about one loaded data project, one small answer per call (about 2 KB). "
@@ -52,6 +54,10 @@ INSTRUCTIONS = (
     "join_profile: what joining two tables on given keys does (cardinality class, match rate each way, null keys, unmatched by a column); planned only unless project is given, run only with run=true, and a run is saved so check_query uses it. "
     "rows_filtered: where are rows dropped on the way to a column (WHERE, joins, QUALIFY, EXISTS), and with a predicate which conditions remove the rows you expect. "
     "deployed_status: is a table built, and does it match the repository (columns only in one side, possible renames, types, partitioning), compared offline from the schema snapshot. "
+    "writers, readers (since=90d, outside_project=true), freshness, owner, where_defined, references: the asset index (--asset-index FILE, or the loaded "
+    "project's code): who writes and reads a table with each edge's origin and confidence, when it was last loaded, who owns it, which tables compute "
+    "a column, and every place a table is named; each names the job history it could not see. People in job history are pseudonymised unless the server "
+    "was started with --principals show. "
     "Every answer states what it could not determine and why, and names a next step; "
     "'more' says which argument (offset, max_bytes) returns the rest. "
     "All tools are read-only of your project. None makes a network call unless asked: check_query with dry_run=true and profile_table or join_profile with "
@@ -94,6 +100,9 @@ class AgentServer(profile_mcp.Server):
         tool = self.tools.get(name) if isinstance(name, str) else None
         if tool is None:
             raise profile_mcp._Error(profile_mcp.INVALID_PARAMS, "unknown tool")
+        if tool.standalone and getattr(self.session, "asset_index_file", None) is not None:
+            body, failed = mcp_answers.call(tool, self.session, params.get("arguments"))  # answered from the index file alone
+            return {"content": [{"type": "text", "text": mcp_answers.dump(body)}], "isError": failed}
         index = self.session.index
         if index is not None and (warming := index.before_call()) is not None:
             # the index is still being built (or rebuilt after an edit): say so, with progress, instead of a guess
@@ -163,6 +172,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--docs", type=Path, action="append", metavar="DIR", help="Folder of Markdown docs (read-only, repeatable). Its 'Primary key: a, b' lines or primary-key columns state a table's grain (answers show such a grain as declared, with the file it came from), and its tables of columns (Column | Description) give column descriptions, shown with the file they came from; a time zone a description mentions is only a hint.")
     parser.add_argument("--malloy", type=Path, action="append", metavar="DIR", help="Folder of Malloy files whose source primary_key states the grain of the table it reads (read-only, repeatable)")
+    parser.add_argument("--asset-index", type=Path, metavar="FILE", help="the asset index file built by python -m kumosql assets ingest (read-only): "
+                        "writers, readers, freshness, owner, where_defined and references answer from it, even with no project given")
+    parser.add_argument("--principals", choices=("show", "redact", "hide"), default="redact",
+                        help="how job-history principals appear in answers (default redact: people as pseudonyms with their domain, service "
+                        "accounts in full; show: as stored in the index; hide: counts by project only)")
     parser.add_argument("--profiles", type=Path, help="folder of saved data profiles (default: data-profiles in the KumoSQL data folder)")
     parser.add_argument("--cache-dir", type=Path, help="folder where the analysed index is saved so the next start is warm (default: the per-user cache folder, outside the project)")
     parser.add_argument("--no-cache", action="store_true", help="do not save or read the analysed index")
@@ -190,6 +204,13 @@ def main(argv: list[str] | None = None) -> int:
             check_schema_snapshot(args.schema_snapshot)  # fail at start, not as a silent gap in every answer
         except SchemaSnapshotError as exc:
             parser.error(f"--schema-snapshot: {exc}")
+    if args.asset_index:
+        from .asset_index.store import AssetIndex, AssetIndexError
+
+        try:
+            AssetIndex.open_read_only(args.asset_index).close()  # fail at start, not as an error in every answer
+        except AssetIndexError as exc:
+            parser.error(f"--asset-index: {exc}")
     boundary = None
     if args.boundary:
         from .boundary import BoundaryError, read_file
@@ -222,6 +243,8 @@ def main(argv: list[str] | None = None) -> int:
         boundary=boundary,
         docs=args.docs or (),
         malloy=args.malloy or (),
+        asset_index=args.asset_index,
+        principals=args.principals,
     )
     server = AgentServer(session)
     if loader is not None:

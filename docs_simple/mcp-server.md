@@ -144,6 +144,19 @@ The limit: KumoSQL only knows what the file says. A job or dashboard you did not
 
 If those outside jobs are old scheduled BigQuery jobs you are moving into Dataform, you can instead load their SQL into the project itself with `--job-sql` (a folder of scripts with a `jobs.yaml`, or a job-history export). A trace then goes from a Dataform model into the old job that wrote the table. See [understanding a whole pipeline](pipeline-analysis.md#old-scheduled-jobs-next-to-a-new-dataform-project).
 
+## Who reads and writes a table
+
+Build an asset index once with `python -m kumosql assets ingest ...` (your Dataform or dbt project, a folder of scheduled SQL jobs, a job-history export, Tableau workbooks), then start the server with `--asset-index assets.sqlite`. Six more questions work, even without a project:
+
+- **What writes this table?** (`writers`) The models and jobs that build it, and the accounts that loaded it in job history.
+- **Who reads it, and from where?** (`readers`) For example "who outside its project read `customer_totals` in the last 90 days": the people and projects, the models and dashboards, and the projects whose job history is missing ("job history for project acme-marketing: not accessible"). BigQuery only logs a query in the project that ran it, so a missing project is a real blind spot, and the answer says so.
+- **When was it last loaded?** (`freshness`) The last good load, how often it usually loads, and whether the last attempt failed.
+- **Who owns it?** (`owner`) A declared owner first (dbt `meta.owner`, a label in the config, CODEOWNERS), then weaker hints: who loads it, who last changed its file.
+- **Where is this column defined?** (`where_defined`) The tables that compute it, the ones that declare it and the ones that only pass it through.
+- **Where is this table named?** (`references`) Every ref, hard-coded name, YAML entry, Markdown link or heading and file name, with file and line.
+
+People in job history are shown to the agent as pseudonyms like `user:3f2a9c1d@example.com` unless you start the server with `--principals show`; service accounts are shown in full. Details: [the asset index](../docs/asset-index.md) and [the full reference](../docs/mcp-server.md#the-asset-index).
+
 ## Column types: the schema snapshot
 
 The file has one row per column, like BigQuery's `INFORMATION_SCHEMA.COLUMNS`:
