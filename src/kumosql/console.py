@@ -20,6 +20,9 @@ The functions to call:
 * ``say(message)`` / ``warn(message)``: one status line.
 * ``error(message, exc=None, code=None, hint=None)``: one ``ERROR [code]`` line, a
   ``hint:`` line, and the redacted traceback in ``ui.log`` only.
+* ``log_failure(message, exc)``: the same ``ERROR`` line and traceback in ``ui.log`` only, never on the
+  console (for a process whose console is a protocol, such as the agent server), returning ``where(exc)``:
+  ``kumosql/file.py:line in function``, safe to show anywhere.
 * ``with task("repo load", repo=url) as t:``: start and end lines with the time
   taken, nested names (``repo load > write cached clone``), ``t.note(files=12)``,
   ``t.progress(done, total)``, a "still running" line every few seconds and a
@@ -249,10 +252,44 @@ def classify(exc: BaseException | None, message: str = "") -> str:
     return "KS-INTERNAL"
 
 
+_PACKAGE_FOLDERS = tuple(dict.fromkeys(
+    os.path.normcase(folder) + os.sep for folder in (os.path.dirname(os.path.abspath(__file__)), str(Path(__file__).resolve().parent))
+))
+_FUNCTION_NAME = re.compile(r"[A-Za-z_<][\w<>.-]{0,79}")
+
+
+def _in_package(filename: str) -> bool:
+    """Whether a traceback frame's file is part of KumoSQL itself."""
+
+    try:
+        return os.path.normcase(os.path.abspath(filename)).startswith(_PACKAGE_FOLDERS)
+    except (TypeError, ValueError, OSError):
+        return False
+
+
+def _frame_text(frame: traceback.FrameSummary) -> str:
+    name = Path(frame.filename).name
+    shown = f"kumosql/{name}" if _in_package(frame.filename) else name
+    function = frame.name if _FUNCTION_NAME.fullmatch(frame.name or "") else "?"
+    return f"{shown}:{frame.lineno} in {function}"
+
+
+def where(exc: BaseException) -> str:
+    """Where ``exc`` was raised: the innermost frame in KumoSQL's own code as ``kumosql/file.py:line in function``.
+
+    With no KumoSQL frame, the innermost frame by file name only. It holds a file name, a line number and a function name,
+    never a folder, the exception's message, a table name or SQL, so an answer or a console line may show it.
+    """
+
+    frames = traceback.extract_tb(exc.__traceback__) if exc.__traceback__ is not None else []
+    own = [frame for frame in frames if _in_package(frame.filename)]
+    chosen = (own or frames)[-1:] or [None]
+    return _frame_text(chosen[0]) if chosen[0] is not None else "an unknown place"
+
+
 def format_traceback(exc: BaseException) -> list[str]:
     """Frames kept (package files by name and line, others by file name only), messages left to redaction."""
 
-    package = str(Path(__file__).resolve().parent)
     lines = []
     chain = []
     current = exc
@@ -261,9 +298,7 @@ def format_traceback(exc: BaseException) -> list[str]:
         current = current.__cause__ or (None if current.__suppress_context__ else current.__context__)
     for item in reversed(chain):
         for frame in traceback.extract_tb(item.__traceback__):
-            name = frame.filename
-            shown = f"kumosql/{Path(name).name}" if name.startswith(package) else Path(name).name
-            lines.append(f"  at {shown}:{frame.lineno} in {frame.name}")
+            lines.append(f"  at {_frame_text(frame)}")
         position = re.search(r"Line \d+, Col: \d+", str(item))
         lines.append(f"{type(item).__name__}: [{classify(item)}]" + (f" {position.group(0)}" if position else ""))
         if item is not chain[0]:
@@ -282,6 +317,33 @@ def error(message: str, exc: BaseException | None = None, trace: bool = True, co
         for line in format_traceback(exc):
             log("  " + line, "TRACE", summarized=True)
         _show(f"{datetime.now():%H:%M:%S}   (traceback with file names and line numbers is in ui.log)")
+
+
+def log_failure(message: str, exc: BaseException) -> str:
+    """Write one ``ERROR [code]`` line naming where ``exc`` was raised, and its redacted traceback, to ``ui.log`` only.
+
+    Nothing goes to the console (stdout or stderr), so a process that speaks a protocol on them can call it from any
+    thread. A traceback a stage already logged (:func:`task`) is not written twice. Never raises; returns :func:`where`.
+    """
+
+    try:
+        place = where(exc)
+    except Exception:  # noqa: BLE001
+        place = "an unknown place"
+    try:
+        log(f"ERROR [{classify(exc, message)}] {message} ({type(exc).__name__} at {place})", summarized=True)
+        if getattr(exc, "_kumosql_logged", False):
+            log("  (its traceback is above, where the stage it stopped logged it)", "TRACE", summarized=True)
+        elif exc.__traceback__ is not None:
+            for line in format_traceback(exc):
+                log("  " + line, "TRACE", summarized=True)
+            try:
+                exc._kumosql_logged = True  # type: ignore[attr-defined]
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception:  # noqa: BLE001
+        pass
+    return place
 
 
 # ---------- stages ----------

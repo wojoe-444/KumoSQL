@@ -130,6 +130,101 @@ def test_a_project_that_cannot_be_loaded_is_reported_not_raised(tmp_path):
     assert ask(server, "describe_table", table="x")[1]  # asking again does not load again
 
 
+# ------------------------------------------------------------- unexpected failures
+
+#: what an exception's message might carry (a table name, SQL): it must reach no answer, no stderr line and no log line
+SECRET = "SELECT salary FROM `acme-prod.payroll.staff`"
+
+
+def closure_line():
+    """The line of ``trace_memo._Replay._closure_of`` that hashes a model's definition: where the reported KeyError was raised."""
+
+    import inspect
+
+    from kumosql import trace_memo
+
+    lines, first = inspect.getsourcelines(trace_memo._Replay._closure_of)
+    return first + next(number for number, text in enumerate(lines) if "definition_digest(" in text)
+
+
+def break_the_trace_key(monkeypatch):
+    """Make keying a model's trace raise, as a declared source in the analysis order did (``KeyError`` in ``_closure_of``)."""
+
+    from kumosql import trace_memo
+
+    def broken(_model):
+        raise KeyError(SECRET)
+
+    monkeypatch.setattr(trace_memo, "definition_digest", broken)
+
+
+def test_an_unexpected_failure_says_where_it_was_raised_and_logs_the_redacted_traceback_to_ui_log(tmp_path, monkeypatch, capsys):
+    from kumosql import console, mcp_cache
+
+    project = write_project(tmp_path / "proj", SMALL)
+    break_the_trace_key(monkeypatch)
+    session = Session(loader=lambda: load_project(project), root=project)
+    index = mcp_cache.Index(session, cache=None, wait_seconds=60, log=lambda _t: None)
+    server = mcp_server.AgentServer(session)
+    index.start()
+    assert index.wait_ready(60)  # the warm-up failed, and the server is still up
+    body, failed, used = ask(server, "trace_column", table="report", column="total")
+    where = f"kumosql/trace_memo.py:{closure_line()} in _closure_of"
+    assert failed and used <= BOUND
+    assert body == {"error": "trace_column failed: KeyError", "where": where,
+                    "next": ["Try a narrower question; the server is still running.", mcp_answers.SEE_UI_LOG]}
+    assert "ui.log" in body["next"][1]
+
+    captured = capsys.readouterr()
+    assert captured.out == ""  # stdout carries the protocol and nothing else
+    assert f"kumosql mcp: warm-up stopped (KeyError at {where}); the redacted traceback is in ui.log" in captured.err
+    assert f"kumosql mcp: trace_column failed (KeyError at {where}); the redacted traceback is in ui.log" in captured.err
+    logged = console.log_path().read_text(encoding="utf-8")
+    assert f"ERROR [KS-INTERNAL] mcp: trace_column failed (KeyError at {where})" in logged
+    assert f"ERROR [KS-INTERNAL] mcp: warm-up stopped (KeyError at {where})" in logged
+    assert any("TRACE" in line and line.endswith(f"at {where}") for line in logged.splitlines())  # the frames, by file and line
+    for text in (json.dumps(body), captured.err, logged):
+        assert "acme-prod" not in text and "salary" not in text  # never the exception's message
+    for text in (json.dumps(body), captured.err):
+        assert str(tmp_path) not in text and str(ROOT) not in text and "\\" not in text  # never a folder
+
+
+def test_no_cache_keys_no_trace_and_stdout_carries_only_json_rpc_when_a_tool_fails(tmp_path, monkeypatch):
+    project = write_project(tmp_path / "proj", SMALL)
+    break_the_trace_key(monkeypatch)
+    request = json.dumps({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                          "params": {"name": "trace_column", "arguments": {"table": "report", "column": "total"}}}) + "\n"
+
+    def serve(*flags):
+        old_in, old_out = sys.stdin, sys.stdout
+        sys.stdin, sys.stdout = io.StringIO(request), io.StringIO()
+        try:
+            assert mcp_server.main([str(project), "--warm-wait", "60", *flags]) == 0
+            out = sys.stdout.getvalue()
+        finally:
+            sys.stdin, sys.stdout = old_in, old_out
+        replies = [json.loads(line) for line in out.splitlines()]  # every stdout line is a JSON-RPC message
+        assert [reply["id"] for reply in replies] == [7]
+        return json.loads(replies[0]["result"]["content"][0]["text"]), replies[0]["result"]["isError"]
+
+    body, failed = serve("--no-cache")  # a cold analysis: no trace is keyed, saved or replayed, so the broken key is never reached
+    assert not failed and body["column"] == "p.ds.report.total" and body["complete"] is True
+    body, failed = serve("--cache-dir", str(tmp_path / "cache"))
+    assert failed and body["error"] == "trace_column failed: KeyError"
+    assert body["where"] == f"kumosql/trace_memo.py:{closure_line()} in _closure_of"
+
+
+def test_a_loader_that_raises_unexpectedly_says_where_and_names_ui_log(capsys):
+    import re
+
+    server = mcp_server.AgentServer(Session(loader=lambda: load_project(None)))  # a bug in loading, not a bad project
+    body, failed, _ = ask(server, "describe_table", table="x")
+    assert failed
+    assert re.fullmatch(r"the project could not be loaded \(AttributeError at kumosql/mcp_session\.py:\d+ in load_project; "
+                        r"the redacted traceback is in ui\.log\)", body["error"])
+    assert "kumosql mcp: the project could not be loaded (AttributeError at kumosql/mcp_session.py:" in capsys.readouterr().err
+
+
 def test_the_stdio_loop_answers_one_line_per_request(small):
     lines = "\n".join([
         json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "describe_table", "arguments": {"table": "totals"}}}),

@@ -60,6 +60,44 @@ def test_error_is_one_line_then_traceback(tmp_path, monkeypatch):
     assert "boom" not in "\n".join(lines)
 
 
+def test_where_names_the_innermost_kumosql_frame_by_file_and_line_and_never_a_folder_or_message():
+    import re
+
+    from kumosql import trace_memo
+
+    try:
+        trace_memo.decode_delta(["SELECT salary FROM `acme-prod.payroll.staff`"])
+    except trace_memo.MemoError as exc:
+        own = exc
+    assert re.fullmatch(r"kumosql/trace_memo\.py:\d+ in decode_delta", console.where(own))
+    try:
+        json.loads("{")
+    except ValueError as exc:
+        outside = exc
+    place = console.where(outside)  # no KumoSQL frame: the innermost frame, by file name only
+    assert re.fullmatch(r"[\w.]+\.py:\d+ in \w+", place) and "/" not in place and "\\" not in place
+    assert console.where(KeyError("never raised")) == "an unknown place"
+
+
+def test_log_failure_writes_the_error_and_traceback_to_ui_log_once_and_nothing_to_the_console(tmp_path, monkeypatch, capsys):
+    from kumosql import trace_memo
+
+    monkeypatch.setenv("KUMOSQL_HOME", str(tmp_path))
+    try:
+        trace_memo.decode_delta(["SELECT salary FROM `acme-prod.payroll.staff`"])
+    except trace_memo.MemoError as exc:
+        caught = exc
+    place = console.where(caught)
+    assert console.log_failure("mcp: thing failed", caught) == place
+    console.log_failure("mcp: thing failed again", caught)
+    assert capsys.readouterr() == ("", "")  # never the console: the agent server's stdout is its protocol
+    lines = (tmp_path / "ui.log").read_text(encoding="utf-8").splitlines()
+    assert f"ERROR [KS-INTERNAL] mcp: thing failed (MemoError at {place})" in lines[0]
+    assert sum(line.endswith(f"at {place}") for line in lines) == 1  # the traceback is written once
+    assert "its traceback is above" in lines[-1]
+    assert "acme-prod" not in "\n".join(lines) and "salary" not in "\n".join(lines)
+
+
 def test_banner_names_the_environment(tmp_path, monkeypatch):
     monkeypatch.setenv("KUMOSQL_HOME", str(tmp_path))
     text = "\n".join(console.banner("http://127.0.0.1:1/"))

@@ -15,11 +15,16 @@ Adding a tool is one function in a module imported by :mod:`kumosql.mcp_server`:
 
 Every tool also accepts ``max_bytes`` (the size bound) and ``offset`` (where the first list starts),
 so each answer can be widened without a new tool.
+
+A tool that raises an unexpected exception answers ``{"error": "<tool> failed: <type>", "where": "kumosql/<file>.py:<line> in
+<function>", "next": [...]}`` and the server keeps running: :func:`report_failure` writes the redacted traceback to ``ui.log``
+and one line to stderr, never to stdout, which carries the protocol.
 """
 
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -281,6 +286,49 @@ def offset_wanted(arguments: dict) -> int:
     return max(0, arguments.get("offset", 0))
 
 
+#: the next step of an answer to an unexpected failure (``ui.log`` is in KumoSQL's data folder, never in the project)
+SEE_UI_LOG = (
+    "The redacted traceback (file names and line numbers, no names or SQL) is in ui.log in the KumoSQL data folder "
+    "(KUMOSQL_HOME when set); include it, with 'where', when you report this."
+)
+
+
+def _stderr(text: str) -> None:
+    print(f"kumosql mcp: {text}", file=sys.stderr, flush=True)
+
+
+def report_failure(what: str, exc: BaseException, echo: Callable[[str], None] | None = None, then: str = "") -> str:
+    """Log an unexpected exception and return where it was raised (``kumosql/file.py:line in function``).
+
+    ``ui.log`` gets an ``ERROR`` line and the redacted traceback (:func:`kumosql.console.log_failure`); ``echo`` (stderr by
+    default) gets one line: ``what``, the exception's type and the place, then ``then``. Neither holds the exception's
+    message, a folder, a table name or SQL, and nothing is written to stdout. Never raises.
+    """
+
+    try:
+        from . import console
+
+        place = console.log_failure(f"mcp: {what}", exc)
+    except Exception:  # noqa: BLE001
+        place = "an unknown place"
+    try:
+        (echo or _stderr)(f"{what} ({type(exc).__name__} at {place}); the redacted traceback is in ui.log" + (f"; {then}" if then else ""))
+    except Exception:  # noqa: BLE001
+        pass
+    return place
+
+
+def failure_answer(what: str, exc: BaseException) -> dict:
+    """The bounded answer to an unexpected failure, after :func:`report_failure` logged it."""
+
+    place = report_failure(what, exc)
+    return {
+        "error": clip(f"{what}: {type(exc).__name__}", 200),
+        "where": clip(place, 160),
+        "next": ["Try a narrower question; the server is still running.", SEE_UI_LOG],
+    }
+
+
 def call(tool_: Tool, session: Any, arguments: object) -> tuple[dict, bool]:
     """Run one tool call: the bounded answer, and whether it is an error."""
 
@@ -295,4 +343,4 @@ def call(tool_: Tool, session: Any, arguments: object) -> tuple[dict, bool]:
             body["next"] = exc.next_steps
         return _clip_strings(body, 300), True
     except Exception as exc:  # noqa: BLE001 - a tool must not take the server down
-        return {"error": f"{tool_.name} failed: {type(exc).__name__}", "next": ["Try a narrower question; the server is still running."]}, True
+        return failure_answer(f"{tool_.name} failed", exc), True

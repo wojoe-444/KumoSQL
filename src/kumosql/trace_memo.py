@@ -16,7 +16,14 @@ entry that does not decode is a miss. The analysis falls back to tracing, never 
 * a model reads one that is not traced before it (a dependency cycle);
 * a trace hit a time limit (``lineage_skipped``): that model and everything downstream of it is traced again.
 
-``Pipeline.trace_memo`` is ``None`` unless a caller (the agent-facing server) sets it, and then nothing changes.
+Other writes into a table (``DELETE``, ``UPDATE``, ``TRUNCATE``, DDL, and a ``MERGE`` or ``INSERT`` that is not an
+``operations`` script's last statement, in any script) put no column into it: they only make the tables the writing
+statement reads upstream of the written table, at table level. That parent set is part of each model's key, so these do
+not stop reuse. A written table that is not a model (a declared source) joins the analysis order too; it is never traced,
+has no key, and the models that read it key it as a source.
+
+``Pipeline.trace_memo`` is ``None`` unless a caller (the agent-facing server) sets it, and then nothing changes. A memo made
+with ``reuse=False`` only counts progress: it computes no key and captures, replays and saves nothing.
 """
 
 from __future__ import annotations
@@ -24,13 +31,15 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Mapping
 
 from .pipeline_types import ColumnFilter, ColumnLineage, ColumnRef, LogicStep, PipelineDiagnostic
 
 #: bump when what a trace produces, or how it is saved, changes: saved entries of another version are never read
-FORMAT = 2  # 2: records carry the column's logic (expression, aggregation and partition keys, steps)
+#: 2: records carry the column's logic (expression, aggregation and partition keys, steps)
+#: 3: a saved trace names every table the model's trace makes an opaque reader, also one an earlier model already had
+FORMAT = 3
 
 
 class MemoError(ValueError):
@@ -245,6 +254,9 @@ class TraceState:
     sqlglot_schema: Any
     spellings: dict
     add_table: Callable[[Any, str, dict], None]
+    #: models whose trace made every table they read an opaque reader (``opaque_readers_of`` gets ``upstream[model]``):
+    #: a replay must add those tables even when another model, or an operation, already had, since that may change
+    opaque_by: set = field(default_factory=set)
 
 
 class TraceMemo:
@@ -261,10 +273,14 @@ class TraceMemo:
         previous: Mapping[str, Any] | None = None,
         previous_fingerprint: str | None = None,
         on_finish: Callable[[str, dict], None] | None = None,
+        *,
+        reuse: bool = True,
     ) -> None:
         self.previous = dict(previous or {})
         self.previous_fingerprint = previous_fingerprint
         self.on_finish = on_finish
+        #: False: count progress only (the server's ``--no-cache``): no key is computed, nothing is captured, replayed or saved
+        self.reuse = reuse
         self._lock = threading.Lock()
         #: models traced in the run (a cache miss), and models whose saved trace was replayed
         self.traced: list[str] = []
@@ -288,7 +304,8 @@ class TraceMemo:
     def start(self, state: TraceState, special_texts: list[str], eligible: bool) -> "_Replay":
         """Begin a run. ``eligible`` is False when the project has writes between models (nothing is reused or saved)."""
 
-        fingerprint = project_fingerprint(state.pipeline, state.schema, special_texts)
+        eligible = eligible and self.reuse
+        fingerprint = project_fingerprint(state.pipeline, state.schema, special_texts) if eligible else ""
         with self._lock:
             self.traced, self.reused, self.entries, self.done, self.closures = [], [], {}, 0, None
             self.total = len(state.order)
@@ -309,7 +326,12 @@ class _Replay:
 
     def _closure_of(self, key: str) -> str | None:
         pipeline = self.state.pipeline
-        parts = [definition_digest(pipeline.models[key])]
+        model = pipeline.models.get(key)
+        if model is None:
+            # a declared source another model's script writes (``DELETE``, ``UPDATE``, ...): in the order, never traced,
+            # and keyed by its readers as a source (below), so it needs no key of its own
+            return None
+        parts = [definition_digest(model)]
         for parent in sorted(self.state.upstream.get(key, ())):
             if parent == key:
                 continue
@@ -345,7 +367,7 @@ class _Replay:
                 return True
         with self.memo._lock:
             self.memo.traced.append(key)
-        self.pending = (key, closure, len(state.diagnostics), set(state.opaque_readers_of), state.schema.get(key))
+        self.pending = (key, closure, len(state.diagnostics), set(state.opaque_readers_of) if closure is not None else None, state.schema.get(key))
         return False
 
     def leave(self) -> None:
@@ -377,6 +399,9 @@ class _Replay:
             return
         names = list(dict.fromkeys(ColumnRef(key, name) for name in (*state.outputs.get(key, ()), "*")))
         schema = state.schema.get(key)
+        opaque = state.opaque_readers_of - opaque_before
+        if key in state.opaque_by:
+            opaque |= set(state.upstream.get(key, ()))  # also the tables an earlier model or an operation had made opaque
         delta = {
             "records": [state.records[ref] for ref in names if ref in state.records],
             "direct": [(ref, state.direct[ref]) for ref in names if ref in state.direct],
@@ -386,7 +411,7 @@ class _Replay:
             "conditions": state.conditions.get(key),
             "star": state.star_branch_tables.get(key),
             "template": state.template_reads.get(key),
-            "opaque": state.opaque_readers_of - opaque_before,
+            "opaque": opaque,
             "diagnostics": new_diagnostics,
         }
         self.memo.entries[key] = {"closure": closure, "delta": encode_delta(delta)}
