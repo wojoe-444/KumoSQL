@@ -147,7 +147,7 @@ def plan_key_check(table: str, keys: Iterable[str] | str, executor, *, join: str
             plan.on.append((column.name, other.name))
         plan.other = oin
     plan.sql = _build_sql(plan)
-    _readonly(plan.sql, "the key-check query", _NARROW)
+    _readonly(plan.sql, "the key-check query", _NARROW, dialect=plan.dialect)
     return plan
 
 
@@ -273,6 +273,6 @@ def key_check(table: str, keys: Iterable[str] | str, executor, *, join: str | No
     is over the cap."""
 
     plan = plan_key_check(table, keys, executor, join=join, on=on, include_samples=include_samples, top=top)
-    _readonly(plan.sql, "the key-check query", _NARROW)
+    _readonly(plan.sql, "the key-check query", _NARROW, dialect=plan.dialect)
     rows = executor.run(plan.sql)
     return _result(plan, rows[0] if rows else {}, executor)

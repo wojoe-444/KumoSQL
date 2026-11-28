@@ -56,6 +56,23 @@ def test_readonly_query_shapes_allowed(sql):
     validate_readonly_query(sql)
 
 
+DUCKDB_BAD_SQL = [
+    'DELETE FROM "t"', 'SELECT 1; DROP TABLE "t"', 'UPDATE "t" SET "x" = 1', 'CREATE TABLE "t" AS SELECT 1',
+    "COPY (SELECT 1) TO 'out.csv'", "ATTACH 'other.duckdb' AS other", "INSTALL httpfs",
+    'WITH t AS (DELETE FROM "t" RETURNING *) SELECT * FROM t',
+]
+
+
+def test_a_duckdb_query_is_read_as_duckdb_where_double_quotes_name_columns():
+    """Read as BigQuery, ``l."order_id"`` is a column path with a string in it, which compiled sqlglot refuses."""
+
+    sql = 'WITH "l" AS (SELECT "order_id" FROM "orders_v1") SELECT l."order_id", isnan(1.0) FROM "l" AS l'
+    validate_readonly_query(sql, dialect="duckdb")
+    for bad in DUCKDB_BAD_SQL:
+        with pytest.raises(ValueError, match="read-only SELECT"):
+            validate_readonly_query(bad, dialect="duckdb")
+
+
 @pytest.mark.parametrize("table", ["p.d.t` WHERE FALSE; DROP TABLE p.d.t; --", "`p.d.t`", "p.d.t;",
                                    "p.d", "p.d.t.extra", "p.d.t\n", "p.d.*", "p.d.t$20261003"])
 def test_schema_paths_refused_before_any_request(table, monkeypatch):
