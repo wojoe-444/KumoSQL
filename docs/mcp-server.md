@@ -175,6 +175,8 @@ The same project's handbook states the rule ("sum both counts before dividing"),
 
 **Not checked.** An `AVG` or `SUM` whose argument cannot be followed (a `UNION`, a model that could not be parsed, a `SELECT *` over several tables, an ambiguous column) is listed under `unknown`, grouped by reason. A column of a declared source, or of a table outside the project, is a stored value: nothing is said about it.
 
+**Malloy measures.** `check_malloy` asks the same check about the column a Malloy `sum()` or `avg()` measure reads, and gives the rewrite in Malloy (`measure: m is discounts.sum() / revenue.sum()`). A ratio of aggregates or an average is contradicted there; a division of one row's values stays unconfirmed, because it may convert a unit. See [measures that sum or average a ratio](malloy-check.md#measures-that-sum-or-average-a-ratio).
+
 On the 13 public projects in `tests/fixtures/bq_corpora` (375 models, 88 of which KumoSQL cannot parse) and on monorail-default-company (26 models), `project_checks` finds no re-aggregated ratio. Of their 126 `AVG` and `SUM` calls outside windows, 91 were followed to a value that is not a ratio and 35 could not be followed (most read a model that could not be parsed, or a Dataform template expression). The division by `POWER(2, 40)` in security-analytics converts bytes to terabytes and is not counted.
 
 ## Producers and consumers outside the repository (`--boundary`)

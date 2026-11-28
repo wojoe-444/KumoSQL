@@ -6,8 +6,6 @@ synthetic and offline: no warehouse is asked, and the tests block the network wh
 """
 
 import json
-import sys
-import types
 
 import pytest
 
@@ -340,26 +338,120 @@ def test_sum_or_average_of_a_ratio_of_aggregates_is_contradicted_by_lineage(sess
     model = "source: daily is bigquery.table('ds.daily') extend { measure: a is discount_rate.avg()\n  measure: s is sum(discount_rate)\n  measure: ok is revenue.sum() }\n"
     found = {f.what: f for f in only(run(model, session), "ratio_measure")}
     assert set(found) == {"measure a averages discount_rate", "measure s is discount_rate.sum()"}
-    assert all(f.status == mc.CONTRADICTED and f.why.startswith("contradicted by the lineage of model daily: discount_rate is") for f in found.values())
+    assert all(f.status == mc.CONTRADICTED and f.why.startswith(
+        "contradicted by the lineage of model daily, which computes discount_rate as SUM(discount) / SUM(amount)") for f in found.values())
+    assert "avg() weighs every row the same" in found["measure a averages discount_rate"].why
+    assert "a sum of ratios is not a ratio of the totals" in found["measure s is discount_rate.sum()"].why
+    # the ratio check finds the denominator in revenue (SUM(amount)); nothing holds SUM(discount)
+    assert found["measure a averages discount_rate"].next.startswith("Sum the numerator and the denominator and divide: measure: a is NUMERATOR.sum() / revenue.sum()")
+    assert "ds.daily computes discount_rate as SUM(discount) / SUM(amount), and no column of its table holds the numerator" in found["measure a averages discount_rate"].next
 
 
 def test_a_ratio_known_only_by_its_name_is_unconfirmed():
     [found] = only(run("source: orders is duckdb.table('wh.orders') extend { measure: m is margin_pct.avg() }\n"), "ratio_measure")
-    assert found.status == mc.UNCONFIRMED and "the name margin_pct suggests a ratio" in found.why and "kumosql.ratio_check" in found.why
+    assert found.status == mc.UNCONFIRMED and found.why.startswith("unconfirmed: the name margin_pct, which suggests a ratio")
+    assert "no project, so no lineage to follow (kumosql.ratio_check)" in found.why
 
 
-def test_the_ratio_detector_hook_decides_when_the_module_offers_a_verdict(session, monkeypatch):
-    calls = []
+RATIOS = {
+    "orders.js": 'declare({schema: "wh", name: "orders"});\n',
+    # parts kept beside the ratio: the fix can name both; ROUND(... * 100, 2) keeps the scale
+    "daily.sqlx": 'config { type: "table" }\nSELECT order_day, SUM(discount) AS discounts, SUM(amount) AS revenue,\n'
+                  '  ROUND(SAFE_DIVIDE(SUM(discount), SUM(amount)) * 100, 2) AS discount_pct, AVG(amount) AS avg_amount, COUNT(amount) AS n\n'
+                  'FROM ${ref("wh", "orders")} GROUP BY order_day\n',
+    # a view that passes the ratio through: lineage follows it to daily
+    "daily_v.sqlx": 'config { type: "view" }\nSELECT * FROM ${ref("daily")}\n',
+    # a per-row division (may convert a unit), a division by a constant (a scaling), a passthrough of a stored column
+    "lines.sqlx": 'config { type: "table" }\nSELECT order_id, amount, fx, amount / fx AS amount_usd, amount / 100 AS amount_k, margin_pct FROM ${ref("wh", "orders")}\n',
+}
 
-    def malloy_verdict(session_, key, column, function):
-        calls.append((key, column, function))
-        return (mc.CONFIRMED, "confirmed by the ratio detector: weighted correctly")
 
-    fake = types.ModuleType("kumosql.ratio_check")
-    fake.malloy_verdict = malloy_verdict
-    monkeypatch.setitem(sys.modules, "kumosql.ratio_check", fake)
-    [found] = only(run("source: daily is bigquery.table('ds.daily') extend { measure: a is discount_rate.avg() }\n", session), "ratio_measure")
-    assert found.status == mc.CONFIRMED and calls == [("p.ds.daily", "discount_rate", "avg")]
+@pytest.fixture(scope="module")
+def ratios(tmp_path_factory):
+    root = write_project(tmp_path_factory.mktemp("malloy_ratio") / "proj", RATIOS)
+    return Session(load_sqlx_project(root), root=root, profiles=root.parent / "no-profiles")
+
+
+def ratio_findings(model, session):
+    return {f.what: f for f in only(run(model, session), "ratio_measure")}
+
+
+def test_the_ratio_check_names_both_parts_and_keeps_the_scale_for_the_malloy_rewrite(ratios):
+    found = ratio_findings("source: daily is bigquery.table('ds.daily') extend { measure: d is discount_pct.avg() }\n", ratios)
+    [finding] = found.values()
+    assert finding.status == mc.CONTRADICTED
+    assert finding.why.startswith("contradicted by the lineage of model daily, which computes discount_pct as ROUND(SAFE_DIVIDE(SUM(discount), SUM(amount)) * 100, 2)")
+    assert finding.next == "Divide the sums instead: measure: d is discounts.sum() / revenue.sum() * 100."
+
+
+def test_an_average_of_an_average_is_contradicted_and_the_fix_is_the_sum_over_the_count(ratios):
+    found = ratio_findings("source: daily is bigquery.table('ds.daily') extend { measure: a is avg(avg_amount)\n  measure: s is avg_amount.sum() }\n", ratios)
+    a, s = found["measure a averages avg_amount"], found["measure s is avg_amount.sum()"]
+    assert a.status == s.status == mc.CONTRADICTED
+    assert "which computes avg_amount as an average, AVG(amount)" in a.why and "an average of averages weighs every row the same" in a.why
+    assert "a sum of averages is not a total" in s.why
+    assert a.next == "Divide the sums instead: measure: a is revenue.sum() / n.sum()."
+
+
+def test_a_ratio_passed_through_a_view_is_found_where_it_is_computed(ratios):
+    [finding] = ratio_findings("source: v is bigquery.table('ds.daily_v') extend { measure: d is sum(discount_pct) }\n", ratios).values()
+    assert finding.status == mc.CONTRADICTED and finding.why.startswith("contradicted by the lineage of model daily_v: ds.daily computes discount_pct as ROUND(")
+
+
+def test_a_ratio_reached_through_a_join_is_rewritten_with_the_join_path(ratios):
+    model = ("source: daily is bigquery.table('ds.daily') extend { primary_key: order_day }\n"
+             "source: lines is bigquery.table('ds.lines') extend { join_one: daily on order_id = daily.order_day\n  measure: d is daily.discount_pct.avg() }\n")
+    [finding] = ratio_findings(model, ratios).values()
+    assert finding.status == mc.CONTRADICTED and finding.next == "Divide the sums instead: measure: d is daily.discounts.sum() / daily.revenue.sum() * 100."
+
+
+def test_a_per_row_division_may_convert_a_unit_so_it_stays_unconfirmed(ratios):
+    found = ratio_findings("source: lines is bigquery.table('ds.lines') extend { measure: s is amount_usd.sum()\n  measure: a is amount_usd.avg() }\n", ratios)
+    s, a = found["measure s is amount_usd.sum()"], found["measure a averages amount_usd"]
+    assert s.status == a.status == mc.UNCONFIRMED
+    assert s.why.startswith("unconfirmed: the lineage of model lines, which computes amount_usd as amount / fx; a sum of per-row ratios is not a ratio, unless the division converts a unit")
+    assert s.next == "Divide the sums instead: measure: s is amount.sum() / fx.sum(). (If the division converts a unit, such as an exchange rate, sum() is right.)"
+    assert "(If the division converts a unit, such as an exchange rate, avg() is right.)" in a.next
+
+
+def test_a_division_by_a_constant_and_a_sum_are_not_ratios(ratios):
+    model = ("source: lines is bigquery.table('ds.lines') extend { measure: k is amount_k.sum()\n"
+             "  dimension: cents is amount * 100\n  dimension: dollars is amount / 100\n  measure: c is dollars.sum() }\n"
+             "source: daily is bigquery.table('ds.daily') extend { measure: t is revenue.sum() }\n")
+    assert ratio_findings(model, ratios) == {}
+
+
+def test_a_stored_column_named_like_a_ratio_says_the_lineage_found_no_division(ratios):
+    [finding] = ratio_findings("source: lines is bigquery.table('ds.lines') extend { measure: m is margin_pct.avg() }\n", ratios).values()
+    assert finding.status == mc.UNCONFIRMED and finding.why.startswith("unconfirmed: the name margin_pct, which suggests a ratio")
+    assert "the ratio check finds no division computing margin_pct in the project" in finding.why
+
+
+def test_a_malloy_dimension_is_judged_by_the_ratio_rule_and_names_its_parts(ratios):
+    model = ("source: lines is bigquery.table('ds.lines') extend { dimension: share is amount / fx\n"
+             "  measure: s is share.sum()\n  measure: a is avg(share)\n  dimension: pct is amount / fx * 100\n  measure: p is pct.avg() }\n")
+    found = ratio_findings(model, ratios)
+    s, p = found["measure s is share.sum()"], found["measure p averages pct"]
+    assert s.status == found["measure a averages share"].status == p.status == mc.UNCONFIRMED
+    assert s.why.startswith("unconfirmed: the model, which defines share as amount / fx; a sum of per-row ratios is not a ratio")
+    assert s.next.startswith("Divide the sums instead: measure: s is amount.sum() / fx.sum().")
+    # the reader drops number literals: the factor is named, never guessed
+    assert p.why.startswith("unconfirmed: the model, which defines pct as amount / fx * <number>;")
+    assert p.next.startswith("Divide the sums instead: measure: p is amount.sum() / fx.sum() times the dimension's constant factor.")
+
+
+def test_a_failing_ratio_check_is_said_and_stops_nothing(ratios, monkeypatch):
+    from kumosql import ratio_check
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(ratio_check, "column_ratio", broken)
+    report = run("source: daily is bigquery.table('ds.daily') extend { primary_key: order_day\n  measure: d is discount_pct.avg()\n  measure: x is revenue.sum() }\n", ratios)
+    [finding] = only(report, "ratio_measure")
+    assert finding.status == mc.UNCONFIRMED and "the ratio check failed (RuntimeError)" in finding.why
+    assert any("whether revenue is a ratio: the ratio check failed (RuntimeError)" in u["reason"] for u in report.unknown)
+    assert only(report, "primary_key", mc.CONFIRMED)
 
 
 # ------------------------------------------------------------------------------------------- the CLI

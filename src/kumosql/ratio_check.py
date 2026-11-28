@@ -25,6 +25,9 @@ wrong. This module finds that pattern, for ``check_query`` (a draft) and ``proje
   ``expr:SAFE_DIVIDE(agg:SUM(col:...), agg:SUM(col:...))``) is split at the division, and each part is matched with
   the meaning of a column of the table the aggregate reads. A part no column carries is ``unknown``, and the fix says
   where the ratio divides it.
+* **Outside SQL.** :func:`column_ratio` answers the same question for one column of a project table, and
+  :func:`expression_ratio` for one written expression; ``check_malloy`` uses them for Malloy measures that sum or average
+  a column (:mod:`kumosql.malloy_check`).
 
 Everything is offline: the loaded project only, no warehouse, no network.
 """
@@ -401,15 +404,7 @@ class Walker:
             key = self.resolve(source)
             if key is None:
                 return Read(source.alias_or_name or source.name, {}, None)
-            if key in self.pipeline.models:
-                profile = self.session.profiles().get(key)
-                if profile is None:
-                    return Read(short(key), {}, None)
-                grain = profile.grain.keys if profile.grain.known else None
-                return Read(short(key), {a.column: a.meaning for a in profile.attributes}, grain)
-            claim = self.session.grain_claim(key)
-            meanings = {name: f"col:{key}.{name.lower()}" for name in self.pipeline.source_schema.get(key, {})}
-            return Read(short(key), meanings, tuple(claim.keys) if claim is not None else None)
+            return self.table_read(key)
         if isinstance(source, exp.Table):
             label, query = f"CTE {source.name}", _cte_query(tree, source.name, self.columns_of(source, ctes))
         elif isinstance(source, exp.Subquery) and isinstance(_unwrap(source), exp.Query):
@@ -425,6 +420,18 @@ class Walker:
             self._read[sql] = Read(label, {a.column: a.meaning for a in profile.attributes}, grain)
         return self._read[sql]
 
+    def table_read(self, key: str) -> "Read":
+        """Column meanings and grain of the project table ``key`` (a model or a declared source)."""
+
+        if key in self.pipeline.models:
+            profile = self.session.profiles().get(key)
+            if profile is None:
+                return Read(short(key), {}, None)
+            grain = profile.grain.keys if profile.grain.known else None
+            return Read(short(key), {a.column: a.meaning for a in profile.attributes}, grain)
+        claim = self.session.grain_claim(key)
+        meanings = {name: f"col:{key}.{name.lower()}" for name in self.pipeline.source_schema.get(key, {})}
+        return Read(short(key), meanings, tuple(claim.keys) if claim is not None else None)
 
     def _qualified(self, query: exp.Expression) -> exp.Expression:
         """``query`` with every project table written as its full key, the way the profiler resolves it."""
@@ -610,6 +617,63 @@ def _carrier(meaning: str, read: Read) -> str | None:
         if other and normal_meaning(other) == target:
             return name
     return None
+
+
+# ------------------------------------------------------------------ a column of a table, for callers outside SQL
+
+
+@dataclass
+class ColumnRatio:
+    """A column of a project table that is a ratio: where it is computed and which columns of the same table hold its parts."""
+
+    ratio: Ratio
+    #: constant factors applied on the way from where it is computed (``["* 100"]``)
+    scale: list[str]
+    #: the columns of the table that hold the numerator and the denominator (``None`` when lineage finds none)
+    numerator: str | None
+    denominator: str | None
+    #: the denominator is a value of each row, not an aggregate: the division may convert a unit (an exchange rate)
+    per_row: bool
+
+    @property
+    def place(self) -> str:
+        """Where the ratio is computed, in words: ``ds.daily`` or ``ds.daily (CTE totals)``."""
+
+        return _place(self.ratio)
+
+
+def column_ratio(session: Session, key: str, column: str, walker: Walker | None = None) -> ColumnRatio | Trace | None:
+    """Whether ``column`` of the project model ``key`` is a ratio, by the rule an aggregate's argument is judged by.
+
+    A :class:`ColumnRatio` when the value is computed as a division or an ``AVG`` (in ``key`` or a model upstream), the
+    :class:`Trace` (``unknown`` set) when the lineage could not be followed, and ``None`` when it is not a ratio or ``key``
+    is not a model (a stored column is not recognised: nothing is read from column names). It is for checks whose
+    aggregates name a table's column rather than a SQL query, such as Malloy measures (:mod:`kumosql.malloy_check`).
+    """
+
+    walker = walker or Walker(session)
+    if key not in walker.pipeline.models:
+        return None
+    trace = walker._model(key, column, 0)
+    if trace.ratio is None:
+        return trace if trace.unknown else None
+    read = walker.table_read(key)
+    parts = ratio_parts(_meaning_of(read, column))
+    numerator, denominator = (_carrier(part, read) for part in parts) if parts else (None, None)
+    per_row = trace.ratio.per_row if parts is None else not parts[1].startswith("agg:")
+    return ColumnRatio(trace.ratio, trace.scale, numerator, denominator, per_row)
+
+
+def expression_ratio(node: exp.Expression) -> tuple[str, str, str, list[str]] | None:
+    """``(operator, numerator, denominator, scale)`` when ``node`` is a ratio as written (a division by something that is
+    not a constant, under the wrappers and constant factors that keep it one), else ``None``."""
+
+    peeled, scale = _peel(node)
+    found = _division(peeled)
+    if found is None:
+        return None
+    op, numerator, denominator = found
+    return op, _sql(_part(numerator)), _sql(_part(denominator)), scale
 
 
 # ------------------------------------------------------------------ one aggregate

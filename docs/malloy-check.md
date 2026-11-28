@@ -32,13 +32,14 @@ CONTRADICTED primary_key       shop.malloy:1  orders: primary_key order_id of wh
 CONTRADICTED primary_key       shop.malloy:3  daily: primary_key customer_id of ds.daily
              contradicted by the query of model daily, whose grain is (customer_id, order_day): one row per (customer_id, order_day), so customer_id repeats wherever one customer_id has several order_day
 CONTRADICTED ratio_measure     shop.malloy:4  daily: measure avg_discount averages discount_rate
-             contradicted by the lineage of model daily: discount_rate is agg:SUM(col:wh.orders.discount) / agg:SUM(col:wh.orders.amount): each row's ratio is already an aggregate, and avg() weighs every row the same, so it is not the ratio over the rows it covers
+             contradicted by the lineage of model daily, which computes discount_rate as SUM(discount) / SUM(amount): each row's ratio is already an aggregate, and avg() weighs every row the same, so it is not the ratio over the rows it covers
+             next: Sum the numerator and the denominator and divide: measure: avg_discount is NUMERATOR.sum() / revenue.sum(); ds.daily computes discount_rate as SUM(discount) / SUM(amount), and no column of its table holds the numerator.
 CONFIRMED    missing_column    shop.malloy:1  orders: 1 column read from wh.orders
              confirmed by the schema snapshot
 ...
 ```
 
-(Output shortened: each finding also has a `next:` line with the fix or the command to run, and two more columns findings are confirmed.) The exit code is 1 because something is contradicted. `--json` prints the same report as one JSON object (`checked`, `evidence`, `counts`, `findings`, `unknown`).
+(Output shortened: the other findings also have a `next:` line with the fix or the command to run, and two more columns findings are confirmed.) The exit code is 1 because something is contradicted. `--json` prints the same report as one JSON object (`checked`, `evidence`, `counts`, `findings`, `unknown`). The ratio finding's `next` comes from the [ratio check](mcp-server.md#re-aggregated-ratios): `revenue` holds the denominator, `SUM(amount)`, and no column of `ds.daily` holds `SUM(discount)`, so the numerator is a placeholder. Had `daily` also output `SUM(discount) AS discounts`, the fix would read `measure: avg_discount is discounts.sum() / revenue.sum()`.
 
 ## How sure each finding is
 
@@ -72,13 +73,32 @@ A key is never called wrong without evidence. Exit code 2 means the input could 
 | `primary_key` | the table's grain from `table_profile` (derived from a model's query, or declared by its `uniqueKey`); the grain the project states for a table it does not build (a declaration's `assertions.uniqueKey`, a duplicate-key assertion, `--docs`, `--assume-grain`; see [where a grain comes from](mcp-server.md#where-a-grain-comes-from)); saved data profiles and saved `join_profile` runs ([key measurements](mcp-server.md#join_profile-and-key-measurements)) |
 | `join_fan_out` | the same evidence, for the joined table and the joined columns: the joined source's `primary_key` for `with`, the joined side of each equality for `on` |
 | `missing_column` | the schema snapshot (`--schema-snapshot`), the output columns of a model, the columns `--source-schema` declares for a source |
-| `ratio_measure` | the column's lineage (a division, and whether both sides are aggregates), a `scale` declared with `--column-attributes`, a Malloy dimension defined with `/`, or the name (`_pct`, `_rate`, `_ratio`, `share`) |
+| `ratio_measure` | the [ratio check](mcp-server.md#re-aggregated-ratios) on the column's lineage (a division or an `AVG`, in its model or upstream, and which columns hold the numerator and denominator), a Malloy dimension that divides by something that is not a constant, a `scale` declared with `--column-attributes`, or the name (`_pct`, `_rate`, `_ratio`, `share`) |
 
 How the evidence decides a key: a key equal to the grain, or containing it, is confirmed. A key that is part of a longer grain (`order_id` against `(order_id, line_no)`) is contradicted, with the reason in words. A key of other columns than the grain is unconfirmed. A saved measurement with repeats on exactly these columns contradicts; no repeats confirms (a subset with no repeats counts too); a measurement of a longer key says nothing about a shorter one. When the grain allows repeats but a measurement found none, neither decides: the key is unconfirmed and the answer gives both. A measurement is a count on one day, and the answer gives its date.
 
 A Malloy `primary_key` is itself a stated grain elsewhere in KumoSQL (`--malloy DIR` on the agent server), but it is never evidence for itself here: the check leaves out every Malloy claim.
 
-Ratios: `sum()` of a column the project shows is a ratio is contradicted (a sum of ratios is not a ratio). `avg()` of a ratio of aggregates (such as `SUM(discount) / SUM(amount)` per row of a daily table) is contradicted, because it weighs every row the same. `avg()` of a per-row ratio, a declared scale or a ratio known only by its name is unconfirmed: an unweighted mean is right only if every row should count the same. The ratio re-aggregation detector (`kumosql.ratio_check`) is being built separately; [`ratio_verdict`](../src/kumosql/malloy_check.py) is the hook that uses its verdict when it exists.
+### Measures that sum or average a ratio
+
+A `sum()` or `avg()` measure (`x.sum()`, `sum(x)`, `x.avg()`, `avg(x)`, or the same through a join, `customers.x.avg()`) asks the [ratio check](mcp-server.md#re-aggregated-ratios) ([`kumosql.ratio_check.column_ratio`](../src/kumosql/ratio_check.py)) whether the project computes the column as a ratio. That check follows the column through views, CTEs and models to where its value is computed, and splits it into a numerator and a denominator that columns of the same table may hold. The verdict depends on what the ratio divides:
+
+| The project computes the column as | `sum()` | `avg()` |
+| --- | --- | --- |
+| a ratio of aggregates, `SUM(discount) / SUM(amount)` | contradicted: a sum of ratios is not a ratio of the totals | contradicted: it weighs every row the same, so it is not the ratio over the rows it covers |
+| an average, `AVG(amount)` | contradicted: a sum of averages is not a total | contradicted: an average of averages weighs every row the same, whatever the number of values behind it |
+| a division of one row's values, `amount / fx` | unconfirmed: right if the division converts a unit, such as an exchange rate | unconfirmed: right only if every row should count the same |
+| not a ratio (`amount / 100`, `SUM(amount)`, a stored column) | no finding, unless weaker evidence below says otherwise | the same |
+
+The `next` line gives the rewrite in Malloy, `measure: m is discounts.sum() / revenue.sum()`, with the join path and any constant factor (`* 100`) kept. When no column of the table holds a part, that part is a placeholder (`NUMERATOR`), and the line says where the project computes the ratio.
+
+Weaker evidence, used when lineage shows no ratio, and always worded so:
+
+- A Malloy dimension the measure reads is judged from its text by the same rule (`amount / fx` is a division of row values; `amount / 100` is a scaling). The reader drops number literals, so a constant factor is named but its value is not given.
+- A `scale` declared with `--column-attributes`: `sum()` is contradicted, `avg()` unconfirmed.
+- The name alone (`_pct`, `_rate`, `_ratio`, `share`): unconfirmed. The `why` says what lineage found instead, for example `the ratio check finds no division computing margin_pct in the project` (a stored column, which lineage does not recognise) or that there is no project.
+
+A column whose lineage could not be followed (a `UNION`, a model that does not parse) and that nothing else marks as a ratio is listed under `unknown` with the reason. If the ratio check fails, the failure is listed the same way and the other checks still run.
 
 ## Options
 

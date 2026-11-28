@@ -28,10 +28,14 @@ is reported with its date. ``key-check`` prints its result and saves none, so th
 evidence; an unconfirmed key's ``next`` names ``key-check`` to answer it at once and the command whose saved result counts. A source with a ``where:`` filter keeps a subset of its table, so whole-table evidence of repeats does not
 contradict its key (it stays unconfirmed).
 
-Ratio columns: the ratio re-aggregation detector (``kumosql.ratio_check``) is being built separately. :func:`ratio_verdict`
-is the hook that will call it; until it exists, a column counts as a ratio when the project computes it with a division
-(lineage), when ``--column-attributes`` declares a ``scale``, when the Malloy model defines it with ``/``, or (weakest)
-when its name says so.
+Ratio columns: a ``sum()`` or ``avg()`` measure asks the ratio re-aggregation check (:func:`kumosql.ratio_check.column_ratio`)
+whether the project computes the column as a division or an ``AVG``, in its model or upstream, and which columns of the
+table hold the numerator and the denominator (the fix then names them). A ratio of aggregates, or an average, re-aggregated
+by ``sum()`` or ``avg()`` is contradicted. A division of one row's values may convert a unit (an exchange rate), so it stays
+unconfirmed. A Malloy dimension the measure reads is judged from its text by the same rule
+(:func:`kumosql.ratio_check.expression_ratio`: ``amount / 100`` is a scaling, not a ratio), as a division of row values.
+Weaker evidence, used when lineage shows no ratio: a ``scale`` declared with ``--column-attributes`` (``sum()`` of it is
+contradicted), and (weakest, unconfirmed) a name that says so.
 
 Limits: the reader is an approximation, not the Malloy compiler (see :mod:`kumosql.malloy_reader`); what it cannot read is
 listed under ``unknown``. Only ``.malloy`` files are read: no ``.malloynb`` notebooks, no queries' results.
@@ -73,6 +77,8 @@ CHECKS = {
 #: words of Malloy expressions the reader does not already know are never columns
 _MORE_WORDS = {"case", "end", "distinct", "then", "when", "else", "is_not_null", "not"}
 _RATIO_NAME = re.compile(r"(?:^|_)(?:pct|percent|percentage|ratio|rate|share)(?:$|_)", re.IGNORECASE)
+#: one field, or a field through a join (``customers.revenue``)
+_FIELD_PATH = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?")
 
 
 class MalloyInputError(ValueError):
@@ -459,6 +465,7 @@ class Evidence:
         self.assumed = dict(assumed or {})
         self.surface = surface
         self._key_memo: dict[str, str | None] = {}
+        self._walker = None  # the ratio check's walker over the project, built on first use
 
     def describe(self) -> dict:
         return {
@@ -555,33 +562,45 @@ class Evidence:
 
     # ------------------------------------------------------------------ ratios
 
-    def ratio(self, table: str, column: str) -> tuple[str, str] | None:
-        """``(strength, words)`` when the project shows ``table.column`` is a ratio: ``aggregates`` (a ratio of aggregates),
-        ``row`` (a division of row values) or ``declared`` (a declared scale); ``None`` when it shows nothing."""
+    def ratio_lineage(self, table: str, column: str):
+        """``(ratio, note, unknown)``: the :class:`~kumosql.ratio_check.ColumnRatio` the ratio check finds for
+        ``table.column`` (:func:`kumosql.ratio_check.column_ratio`), or ``None`` with ``note`` saying in words why there is
+        none; ``unknown`` is the reason when the lineage could not be followed (``""`` otherwise)."""
+
+        if self.session is None:
+            return None, "no project, so no lineage to follow (kumosql.ratio_check)", ""
+        key = self.key(table)
+        if key is None:
+            return None, f"{table} is not in the project, so its lineage is not followed", ""
+        if key not in self.pipeline.models:
+            return None, f"the project does not build {self.label(table)}, and lineage does not recognise a ratio stored in a table", ""
+        from . import ratio_check
+
+        try:
+            if self._walker is None:
+                self._walker = ratio_check.Walker(self.session)
+            found = ratio_check.column_ratio(self.session, key, column, self._walker)
+        except Exception as exc:  # noqa: BLE001 - the ratio check must not take the other checks down
+            reason = f"the ratio check failed ({type(exc).__name__})"
+            return None, reason, reason
+        if isinstance(found, ratio_check.Trace):
+            return None, f"the ratio check could not follow {column}: {found.unknown}", found.unknown
+        if found is None:
+            return None, f"the ratio check finds no division computing {column} in the project", ""
+        return found, "", ""
+
+    def declared_scale(self, table: str, column: str) -> str | None:
+        """The ``scale`` that ``--column-attributes`` (or the model's config) declares for ``table.column``, or ``None``."""
 
         key = self.key(table)
         if self.session is None or key is None:
             return None
-        pipeline = self.pipeline
-        if key in pipeline.models:
-            profile = self.session.profiles().get(key)
-            meaning = profile.attribute(column) if profile is not None else None
-            text = meaning.meaning if meaning is not None and meaning.status == "known" else None
-            if text and text.startswith("expr:") and (" / " in text or "SAFE_DIVIDE(" in text.upper() or "DIV(" in text.upper()):
-                from .mcp_tools import short_meaning
-
-                parts = re.split(r" / |SAFE_DIVIDE\(|DIV\(", text[5:], flags=re.IGNORECASE)
-                strength = "aggregates" if len(parts) >= 2 and all(p.strip(" ,()").startswith("agg:") for p in parts[:2]) else "row"
-                return strength, f"the lineage of model {key.split('.')[-1]}: {column} is {reader_clip(short_meaning(text[5:]), 90)}"
         try:
             from . import column_meaning
 
-            scale = column_meaning.declared(pipeline, key, column).get("scale")
+            return column_meaning.declared(self.pipeline, key, column).get("scale") or None
         except Exception:  # noqa: BLE001 - declared attributes are optional evidence
-            scale = None
-        if scale:
-            return "declared", f"--column-attributes declares {column} on the scale {scale}"
-        return None
+            return None
 
     # ------------------------------------------------------------------ commands to measure
 
@@ -1165,80 +1184,148 @@ class _Evidence:
             table = join.table or (owner.table if owner is not None else None)
         elif len(path) != 1:
             return
-        evidence = None
+        qualifier = f"{path[0]}." if len(path) == 2 else ""
+        what = f"measure {item.name} is {column}.{function}()" if function != "avg" else f"measure {item.name} averages {column}"
+        at = f"{source.file}:{item.line}"
         defined = owner.field_of(column) if owner is not None else None
         if defined is not None:
             if defined.kind != "dimension":
                 return
-            if not _divides(defined.tokens):
+            found = _malloy_ratio(defined.tokens)
+            if found is None:
                 return
-            evidence = ("model", f"the model defines {column} as {reader_clip(_text(defined.tokens), 60)}")
-        verdict = ratio_verdict(self.ev, table, column, function) if table is not None and defined is None else None
-        what = f"measure {item.name} is {column}.{function}()" if function != "avg" else f"measure {item.name} averages {column}"
-        at = f"{source.file}:{item.line}"
-        if verdict is not None:
-            self.add("ratio_measure", verdict[0], source.name, at, what, verdict[1], verdict[2] if len(verdict) > 2 else None)
+            written, numerator, denominator, scale = found
+            fact = _RatioFact("row", f"the model, which defines {column} as {reader_clip(written, 60)}",
+                              qualifier + numerator if numerator else None, qualifier + denominator if denominator else None, scale)
+        else:
+            fact = self._ratio_fact(table, column, qualifier, item, at) if table is not None else None
+        if fact is not None:
+            self._ratio_finding(source, item, function, fact, at, what)
+
+    def _ratio_fact(self, table: str, column: str, qualifier: str, item: Field, at: str) -> "_RatioFact | None":
+        """What makes ``table.column`` a ratio: the ratio check on the project's lineage first, then a declared scale, then
+        (weakest) the column's name; ``None`` when nothing does."""
+
+        found, note, unknown = self.ev.ratio_lineage(table, column)
+        if found is not None:
+            ratio = found.ratio
+            computed = f"an average, {ratio.written}" if ratio.kind == "average" else ratio.written
+            name = (self.ev.key(table) or table).split(".")[-1]
+            ratio_name = ratio.column or column
+            where = (f"the lineage of model {name}, which computes {ratio_name} as {computed}" if ratio.model == self.ev.key(table) and not ratio.scope
+                     else f"the lineage of model {name}: {found.place} computes {ratio_name} as {computed}")
+            strength = "average" if ratio.kind == "average" else ("row" if found.per_row else "aggregates")
+            return _RatioFact(strength, where, qualifier + found.numerator if found.numerator else None,
+                              qualifier + found.denominator if found.denominator else None, "".join(f" {f}" for f in found.scale),
+                              computed=f"{found.place} computes {ratio_name} as {reader_clip(ratio.written, 80)}")
+        scale = self.ev.declared_scale(table, column)
+        if scale:
+            return _RatioFact("declared", f"--column-attributes, which declares {column} on the scale {scale}", note=note)
+        if _RATIO_NAME.search(column):
+            return _RatioFact("name", f"the name {column}, which suggests a ratio", note=note)
+        if unknown:
+            self.unknown.append({"what": f"{at} measure {item.name}", "reason": f"whether {column} is a ratio: {reader_clip(unknown, 120)}"})
+        return None
+
+    def _ratio_finding(self, source: Source, item: Field, function: str, fact: "_RatioFact", at: str, what: str) -> None:
+        """How sure a ``sum()`` or ``avg()`` of a ratio is wrong, by what shows the column is one (see ``docs/malloy-check.md``)."""
+
+        strength, words = fact.strength, fact.words
+        if fact.numerator and fact.denominator:
+            fix = f"Divide the sums instead: measure: {item.name} is {fact.numerator}.sum() / {fact.denominator}.sum(){fact.scale}."
+        else:
+            missing = " and ".join(part for part, found in (("numerator", fact.numerator), ("denominator", fact.denominator)) if not found)
+            fix = (f"Sum the numerator and the denominator and divide: measure: {item.name} is "
+                   f"{fact.numerator or 'NUMERATOR'}.sum() / {fact.denominator or 'DENOMINATOR'}.sum(){fact.scale}")
+            fix += f"; {fact.computed}, and no column of its table holds the {missing}." if fact.computed else "."
+        if strength == "row":
+            fix += f" (If the division converts a unit, such as an exchange rate, {function}() is right.)"
+        if strength in ("aggregates", "average") or (strength == "declared" and function == "sum"):
+            if function == "sum":
+                why = "a sum of averages is not a total" if strength == "average" else "a sum of ratios is not a ratio of the totals"
+            elif strength == "average":
+                why = "an average of averages weighs every row the same, whatever the number of values behind it"
+            else:
+                why = "each row's ratio is already an aggregate, and avg() weighs every row the same, so it is not the ratio over the rows it covers"
+            self.add("ratio_measure", CONTRADICTED, source.name, at, what, f"contradicted by {words}: {why}", clip(fix, 300))
             return
-        if evidence is None and table is not None:
-            evidence = self.ev.ratio(table, column)
-        if evidence is None and _RATIO_NAME.search(column):
-            evidence = ("name", f"the name {column} suggests a ratio")
-        if evidence is None:
-            return
-        strength, words = evidence
-        fix = "Sum the numerator and the denominator and divide: measure: x is a.sum() / b.sum()."
-        if function == "sum" and strength in ("aggregates", "row", "declared", "model"):
-            self.add("ratio_measure", CONTRADICTED, source.name, at, what,
-                     f"contradicted by {words}: a sum of ratios is not a ratio of anything", fix)
-        elif function == "avg" and strength == "aggregates":
-            self.add("ratio_measure", CONTRADICTED, source.name, at, what,
-                     f"contradicted by {words}: each row's ratio is already an aggregate, and avg() weighs every row the same, so it is not the ratio over the rows it covers", fix)
+        if strength == "row":
+            effect = ("a sum of per-row ratios is not a ratio, unless the division converts a unit, such as an exchange rate" if function == "sum"
+                      else "avg() of a per-row ratio is right only if every row should count the same")
         else:
             effect = "if it is one, a sum of ratios is not a ratio" if function == "sum" else "avg() of a ratio is right only if every row should count the same"
-            self.add("ratio_measure", UNCONFIRMED, source.name, at, what, f"unconfirmed: {words}; {effect} ({_detector_state()})", fix)
+        why = f"unconfirmed: {words}; {effect}" + (f" ({fact.note})" if fact.note else "")
+        self.add("ratio_measure", UNCONFIRMED, source.name, at, what, why, clip(fix, 300))
+
+
+@dataclass
+class _RatioFact:
+    """What shows that a column a measure sums or averages is a ratio."""
+
+    #: ``aggregates`` (a ratio of aggregates), ``average`` (an AVG), ``row`` (a division of one row's values, which may
+    #: convert a unit), ``declared`` (a declared scale) or ``name``
+    strength: str
+    #: the evidence in words, after "contradicted by" or "unconfirmed:"
+    words: str
+    #: the fields of the source holding the numerator and the denominator (the join path included), when known
+    numerator: str | None = None
+    denominator: str | None = None
+    #: constant factors to apply to the rewrite (``" * 100"``, or words when the factor is not known)
+    scale: str = ""
+    #: what the lineage found when it found no ratio (said with weaker evidence)
+    note: str = ""
+    #: where the project computes the ratio, in words (lineage only)
+    computed: str = ""
+
+
+def _malloy_ratio(tokens: list) -> tuple[str, str | None, str | None, str] | None:
+    """``(written, numerator, denominator, scale)`` when a Malloy dimension is a ratio by the rule of
+    :func:`kumosql.ratio_check.expression_ratio` (a division by something that is not a constant): ``amount / 100`` is a
+    scaling, not a ratio. A part is named only when it is one field. The reader drops number literals, so a number is put
+    back where an operand is missing (:func:`_numbers_back`), and a constant factor is named, not its value. Text SQL
+    cannot read (``pick``, ``??``) falls back to a top-level ``/``."""
+
+    import sqlglot
+
+    from .ratio_check import expression_ratio
+
+    written = _text(_numbers_back(tokens, "<number>"))
+    try:
+        tree = sqlglot.parse_one(_text(_numbers_back(tokens, "1")), read="bigquery")
+    except Exception:  # noqa: BLE001 - Malloy syntax SQL does not read: fall back to the top-level division
+        return (written, None, None, "") if _divides(tokens) else None
+    found = expression_ratio(tree) if tree is not None else None
+    if found is None:
+        return None
+    _op, numerator, denominator, scale = found
+    return (written, numerator if _FIELD_PATH.fullmatch(numerator) else None, denominator if _FIELD_PATH.fullmatch(denominator) else None,
+            " times the dimension's constant factor" if scale else "")
+
+
+def _numbers_back(tokens: list, number: str) -> list:
+    """``tokens`` with ``number`` wherever an operand is missing (after an operator or ``(``, before ``)``, ``,`` or a
+    ``*``/``/``/``%``, or at the end): the reader drops number literals, so ``amount / 100`` reads as ``amount /``."""
+
+    out: list = []
+    expect, prev = True, None
+    for token in tokens:
+        punct = token.kind == "punct"
+        closes = punct and token.text in "),"
+        if expect and ((punct and token.text in "*/%") or (closes and not (prev is not None and prev.is_("(")))):
+            out.append(reader._Token("word", number, token.line))
+        out.append(token)
+        if punct and token.text in "*/%+-(,=<>!&|":
+            expect = True
+        elif not punct or token.text == ")":
+            expect = False
+        prev = token
+    if expect and out:
+        out.append(reader._Token("word", number, out[-1].line))
+    return out
 
 
 def _with_notes(why: str, notes: list[str]) -> str:
     return why + "".join(f"; {note}" for note in notes[:1])
-
-
-# ------------------------------------------------------------------ the ratio detector hook
-
-
-def _detector_state() -> str:
-    try:
-        from . import ratio_check  # type: ignore[attr-defined]  # noqa: F401
-    except ImportError:
-        return "the ratio re-aggregation detector, kumosql.ratio_check, is not in this version"
-    return "the ratio re-aggregation detector gave no verdict"
-
-
-def ratio_verdict(evidence: Evidence, table: str, column: str, function: str) -> tuple | None:
-    """HOOK for the ratio re-aggregation detector, ``kumosql.ratio_check``, which is being built on another branch.
-
-    When that module exists and offers ``malloy_verdict(session, table_key, column, function)`` returning ``None`` (no
-    opinion) or ``(status, why[, next])`` with a status of :data:`STATUSES`, its verdict is used for a measure that applies
-    ``function`` (``sum`` or ``avg``) to ``table.column``. Until then this returns ``None`` and the fallback in
-    ``_Evidence._ratio`` decides from lineage, declared attributes and names.
-    """
-
-    try:
-        from . import ratio_check  # type: ignore[attr-defined]
-    except ImportError:
-        return None
-    judge = getattr(ratio_check, "malloy_verdict", None)
-    if judge is None or evidence.session is None:
-        return None
-    key = evidence.key(table)
-    if key is None:
-        return None
-    try:
-        verdict = judge(evidence.session, key, column, function)
-    except Exception:  # noqa: BLE001 - a detector failure must not stop the check
-        return None
-    if verdict is None or not isinstance(verdict, tuple) or verdict[0] not in STATUSES:
-        return None
-    return verdict
 
 
 # ------------------------------------------------------------------ token helpers
