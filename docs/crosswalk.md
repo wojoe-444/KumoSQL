@@ -49,7 +49,7 @@ A declaration enters a proof by rewriting each read of the right-hand table into
 - `counterpart`: the table on the other side, `null` when it has none;
 - `column_matches`: one `{left_column, right_column, implied}` per pair. A `null` column has no counterpart. `implied` marks a column that a `--whole` declaration gives the same name on both sides without listing it; that only applies when a table is given.
 
-`load_all()` returns every entry.
+`load_all()` returns every entry. The [agent server](mcp-server.md#two-versions-of-a-set-of-tables-the-crosswalk-rules-and-reconcile-results)'s `crosswalk_lookup` answers with the same lookup, in about 2 KB.
 
 The listed JSON is a crosswalk file for [reconcile](reconcile.md):
 

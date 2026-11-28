@@ -52,6 +52,8 @@ REASONS = {
     "unparsed_operation": "an operation statement could not be read",
     "insert_target_columns": "an INSERT without a column list",
     "qualify_error": "column names could not be resolved",
+    "opaque_view": "a view whose definition is not loaded, so the tables and columns it reads are not seen",
+    "unresolved_column": "the column could not be matched to one table the query reads",
 }
 
 _COLUMN_MEANING = re.compile(r"col:(\S+?)(?=[\s(),|]|$)")
@@ -358,7 +360,10 @@ def _describe_source(session: Session, key: str, readers: list[str], offset: int
     "trace_column",
     "Trace a column to its sources",
     "Where does this value come from, and which rows reach it? Follows a model's output column back through every model to "
-    "the source columns, lists the filters and joins that limit its rows once per model, and says which steps could not be followed.",
+    "the source columns, lists the filters and joins that limit its rows once per model, and says which steps could not be followed. "
+    "hops shows each step of the path: how the value is computed there (expression), the grain it is computed at (aggregation_keys), "
+    "how many conditions limit its rows, the scheduled job and step that computes it (--job-sql), and why a step stops (opaque_view: "
+    "a view whose definition is not loaded).",
     {
         "table": {"type": "string", "description": "A table of the project: full key, dataset.table or the table name."},
         "column": {"type": "string", "description": "An output column of the table; a field inside a STRUCT column may follow a dot (payload.user.id)."},
@@ -383,10 +388,13 @@ def trace_column(session: Session, args: dict) -> Answer:
     groups = _filter_groups(trace)
     touching = _touching_count(trace)
     filters_total = sum(len(g["filters"]) + g.get("more", 0) for g in groups)
+    hops = [_hop_item(step) for step in trace.hops]
+    jobs, job_steps = _job_chain(trace)
+    views = list(dict.fromkeys(step.model for step in trace.hops if step.reason == "opaque_view"))
 
     is_model = key in pipeline.models
     kind = record.transform if record is not None else ("source column" if not is_model else "unknown")
-    answer = Answer(_trace_summary(ref, kind, len(sources), len(tables), filters_total, trace))
+    answer = Answer(_trace_summary(ref, kind, len(sources), len(tables), filters_total, trace, jobs, views))
     answer.fields["column"] = str(ref)
     answer.fields["computed_by"] = kind
     answer.fields["complete"] = trace.complete
@@ -395,8 +403,12 @@ def trace_column(session: Session, args: dict) -> Answer:
     answer.counts = {
         "source_columns": len(sources), "models_passed": len(tables), "upstream_columns": len(trace.upstream),
         "filters": filters_total, **({"filters_on_column": touching} if filters_total else {}), "read_by_columns": len(pipeline.downstream_columns(ref)),
+        "hops": len(hops), **({"job_steps": job_steps} if job_steps else {}), **({"opaque_views": len(views)} if views else {}),
     }
     answer.add_list("sources", sources[offset:][:PAGE], total=len(sources), offset=offset, primary=True)
+    # one entry per column on the path, the asked column first. A cut for size takes the farthest hops first, and takes
+    # hops before the sources and the filters (which say which rows reach the column), always saying how many it showed
+    answer.add_list("hops", hops[:PAGE], total=len(hops), cut_first=True)
     answer.add_list(
         "filters_by_model", groups[:PAGE], total=len(groups),
         unit=lambda group: (len(group["filters"]), len(group["filters"]) + group.get("more", 0)), unit_name="conditions",
@@ -413,6 +425,11 @@ def trace_column(session: Session, args: dict) -> Answer:
     first_unknown = next((item for item, _ in trace.unknown if item.table in pipeline.models), None)
     if first_unknown is not None:
         answer.next(f"describe_table table={first_unknown.table} shows why it could not be followed.")
+    if views:
+        answer.next(_OPAQUE_NEXT.format(view=views[0]))
+    job_hop = next((step for step in trace.hops if step.job_id is not None and _file(session, step.model)), None)
+    if job_hop is not None:
+        answer.next(f"Open {_file(session, job_hop.model)} (job {job_hop.job_id} step {job_hop.step}) for the scheduled job's SQL.")
     if filters_total > 3:
         answer.next(f"rows_filtered table={key} column={name} lists every condition in path order; add predicate=... to check rows you expect.")
     if pipeline.downstream_columns(ref):
@@ -424,26 +441,98 @@ def trace_column(session: Session, args: dict) -> Answer:
 
 
 def _source_column(session: Session, ref: ColumnRef) -> Answer:
+    from .view_definitions import is_opaque_view
+
     readers = sorted({column.table for column in session.pipeline().downstream_columns(ref)})
-    answer = Answer(f"{ref.table.split('.')[-1]}.{ref.dotted} is a column of a source: the project does not build it, so nothing is upstream; {len(readers)} model{'s' if len(readers) != 1 else ''} compute values from it.")
+    opaque = is_opaque_view(session.pipeline(), ref.table)
+    what = "a view whose definition is not loaded, so what it reads is not seen" if opaque else "a source: the project does not build it, so nothing is upstream"
+    answer = Answer(f"{ref.table.split('.')[-1]}.{ref.dotted} is a column of {what}; {len(readers)} model{'s compute' if len(readers) != 1 else ' computes'} values from it.")
     answer.fields["column"] = str(ref)
-    answer.fields["computed_by"] = "source column"
+    answer.fields["computed_by"] = "view column (definition not loaded)" if opaque else "source column"
     answer.counts = {"read_by_models": len(readers)}
     column_meaning.trace_notes(answer, session, ref)
     answer.add_list("read_by", readers[:PAGE], total=len(readers), primary=True)
+    if opaque:
+        answer.unknown(f"what {ref.table.split('.')[-1]} reads", explain("opaque_view"))
+        answer.next(_OPAQUE_NEXT.format(view=ref.table))
     answer.next(f"impact table={ref.table} column={ref.dotted} lists what depends on it.")
     boundary.annotate_trace(session, [ref], answer)
     return answer
 
 
-def _trace_summary(ref: ColumnRef, kind: str, sources: int, models: int, filters: int, trace) -> str:
+#: the next step of a trace that stops at a view: how a person turns the (opt-in) definition lookup on; nothing is fetched otherwise
+_OPAQUE_NEXT = (
+    "The trace stops at view {view}, whose definition is not loaded. To follow it, restart the server with the BigQuery "
+    "schema lookup on (KUMOSQL_SCHEMA_FETCH=1: a free tables.get call), or add --fetch-views-billed for INFORMATION_SCHEMA.VIEWS "
+    "under the byte cap. Nothing is fetched otherwise."
+)
+
+
+def _trace_summary(ref: ColumnRef, kind: str, sources: int, models: int, filters: int, trace, jobs: list[str] = (), views: list[str] = ()) -> str:
     where = f"{sources} source column{'s' if sources != 1 else ''} through {models} model{'s' if models != 1 else ''}"
     if not sources and trace.complete:
         where = "no source column (literals only)" + (f", through {models} model{'s' if models != 1 else ''}" if models else "")
     text = f"{ref.table.split('.')[-1]}.{ref.dotted} ({kind}) comes from {where}; {filters} row condition{'s' if filters != 1 else ''} limit it."
+    if jobs:
+        text += f" The path runs through scheduled job{'s' if len(jobs) != 1 else ''} {', '.join(jobs)}."
+    if views:
+        named = ", ".join(view.split(".")[-1] for view in views[:3]) + (f" (+{len(views) - 3})" if len(views) > 3 else "")
+        text += f" It stops at view{'s' if len(views) != 1 else ''} {named}, whose definition is not loaded (opaque_view)."
     if trace.complete:
         return text
     return f"{text} The trace is incomplete: {len(trace.unknown)} step{'s' if len(trace.unknown) != 1 else ''} could not be followed, so the sources are a lower bound."
+
+
+_COPIES = ("passthrough", "renamed")  # the expression is the source column itself, already in ``from``
+
+
+def _hop_item(hop) -> dict:
+    """One step of a trace (:class:`~kumosql.pipeline_types.TraceHop`), kept small.
+
+    How the value is computed there (the expression, left out for a plain copy), the grain it is computed at
+    (``aggregation_keys``: ``[]`` is one aggregate over all rows) and the window partition, the columns it is built from
+    one hop back, how many conditions of its model limit its rows (the conditions themselves are in ``filters_by_model``,
+    said once per model), the scheduled job and step that compute it, and why a step that could not be followed stops.
+    """
+
+    item: dict = {"column": str(hop.column)}
+    if not (hop.transform == "unknown" and hop.status == "unknown"):  # a step that stops says so once, under status
+        item["transform"] = hop.transform
+    if hop.expression and hop.transform not in _COPIES:
+        item["expression"] = clip(hop.expression, 120)
+    if hop.aggregation_keys is not None:
+        item["aggregation_keys"] = list(hop.aggregation_keys)
+    if hop.partition_keys is not None:
+        item["partition_keys"] = list(hop.partition_keys)
+    if hop.sources:
+        names = [str(source) for source in hop.sources]
+        item["from"] = names[:3] + ([f"+{len(names) - 3} more"] if len(names) > 3 else [])
+    if hop.status == "unknown" and hop.reason:
+        item["status"] = "unknown"
+        item["reason"] = explain(hop.reason)
+    elif hop.filters_unknown:
+        item["filters"] = "unknown"
+    elif hop.filters:
+        item["filters"] = len(hop.filters)
+    if hop.job_id is not None:
+        item["job_id"] = hop.job_id
+        if hop.step is not None:
+            item["step"] = hop.step
+    return item
+
+
+def _job_chain(trace) -> tuple[list[str], int]:
+    """The scheduled jobs on the path, each with its steps in path order (``daily_orders (steps 2, 1)``), and how many steps."""
+
+    steps: dict[str, list[int]] = {}
+    for hop in trace.hops:
+        if hop.job_id is None:
+            continue
+        listed = steps.setdefault(hop.job_id, [])
+        if hop.step is not None and hop.step not in listed:
+            listed.append(hop.step)
+    named = [f"{job} (step{'s' if len(numbers) != 1 else ''} {', '.join(map(str, numbers))})" if numbers else job for job, numbers in steps.items()]
+    return named, sum(max(len(numbers), 1) for numbers in steps.values())
 
 
 def _filter_groups(trace) -> list[dict]:

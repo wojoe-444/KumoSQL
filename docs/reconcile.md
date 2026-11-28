@@ -12,6 +12,8 @@ Floating-point columns agree within a small tolerance, and STRUCT and array colu
 
 Everything is one read-only SQL query, so on BigQuery it is a single job, dry-run first and capped in bytes billed, like every other query KumoSQL runs. It also runs on DuckDB.
 
+An agent reads the saved results and the rules through the [agent server](mcp-server.md#two-versions-of-a-set-of-tables-the-crosswalk-rules-and-reconcile-results): `reconcile_summary` sums up a result saved with `-o FILE`, and `rules_list` lists a rules file, each in about 2 KB. Neither runs a query.
+
 ## An example
 
 ```
