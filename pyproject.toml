@@ -71,6 +71,7 @@ kumosql-query = "kumosql.query_runner:main"
 kumosql-workbook = "kumosql.bi_workbook.cli:main"
 kumosql-notebook = "kumosql.notebook_text:main"
 kumosql-key-check = "kumosql.reconcile_cli:key_check_main"
+kumosql-assets = "kumosql.asset_index.cli:main"
 
 [build-system]
 requires = ["setuptools>=68"]

@@ -22,6 +22,7 @@ from .schema_snapshot import SchemaSnapshot, SchemaSnapshotError, load_schema_sn
 
 
 if TYPE_CHECKING:
+    from .asset_index.store import AssetIndex
     from .boundary import Boundary, BoundarySpec
 
 
@@ -108,6 +109,8 @@ class Session:
         boundary: "Path | BoundarySpec | None" = None,
         docs: Sequence[Path] = (),
         malloy: Sequence[Path] = (),
+        asset_index: "Path | AssetIndex | None" = None,
+        principals: str = "redact",
     ) -> None:
         self._assume_grain = dict(assume_grain or {})
         #: a file of column types (``--schema-snapshot``) or an already loaded snapshot; read on first use, never fetched
@@ -134,6 +137,14 @@ class Session:
         self._boundary_source = boundary
         #: why the boundary file could not be applied (answers then say so under ``unknown``); ``None`` when it was or none was given
         self.boundary_error: str | None = None
+        #: the asset index (``--asset-index FILE``, opened read-only on first use, or an open index); without one, the asset tools
+        #: build an in-memory index from the loaded project (code only, no job history)
+        self.asset_index_file: Path | None = asset_index if isinstance(asset_index, Path) else None
+        self._asset_index = None if isinstance(asset_index, Path) else asset_index
+        self._asset_index_for: int | None = None
+        self.asset_index_error: str | None = None
+        #: how job-history principals are shown to the agent (``show``, ``redact`` or ``hide``; :mod:`kumosql.asset_index.principals`)
+        self.principals = principals
 
     # ------------------------------------------------------------- the project
 
@@ -229,6 +240,34 @@ class Session:
             self.boundary_error = f"the boundary file could not be applied ({type(exc).__name__})"
         print(f"kumosql mcp: --boundary not applied: {self.boundary_error}", file=sys.stderr)
         return None
+
+    def asset_index(self) -> "AssetIndex | None":
+        """The asset index the asset tools read: the file given (read-only), else one built in memory from the loaded project."""
+
+        from .asset_index.store import AssetIndex, AssetIndexError
+
+        with self._lock:
+            if self.asset_index_file is not None:
+                if self._asset_index is None and self.asset_index_error is None:
+                    try:
+                        self._asset_index = AssetIndex.open_read_only(self.asset_index_file)
+                    except AssetIndexError as exc:
+                        self.asset_index_error = str(exc)
+                return self._asset_index
+            if self._asset_index is not None and self._asset_index_for is None:
+                return self._asset_index  # given open (tests, embedding code)
+            pipeline = self.pipeline()
+            if pipeline is None:
+                self.asset_index_error = self.load_error or "no asset index and no project: start the server with --asset-index FILE or a project"
+                return None
+            if self._asset_index is None or self._asset_index_for != id(pipeline):
+                from .asset_index import ingest
+
+                index = AssetIndex.in_memory()
+                ingest.ingest_pipeline(index, pipeline, kind="dataform", location=self.root, scan=self._docs)
+                ingest.rescan_references(index)
+                self._asset_index, self._asset_index_for = index, id(pipeline)
+            return self._asset_index
 
     def _once(self, key: str, compute: Callable[[], object]):
         with self._lock:

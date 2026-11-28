@@ -323,20 +323,23 @@ def _time(value: object) -> str | None:
     return parsed.isoformat().replace("+00:00", "Z")
 
 
+def read_job_records(path: str | Path) -> list[Mapping[str, object]]:
+    """The raw rows of an exported job history: a JSON array, JSON lines, or CSV file (fields as exported)."""
+
+    file = Path(path)
+    text = file.read_text(encoding="utf-8-sig")
+    if file.suffix.lower() == ".csv":
+        return list(csv.DictReader(text.splitlines()))
+    stripped = text.strip()
+    if stripped.startswith("["):
+        return json.loads(stripped)
+    return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+
 def load_jobs(path: str | Path) -> list[ObservedJob]:
     """Load an exported job history: a JSON array, JSON lines, or CSV file."""
 
-    file = Path(path)
-    text = file.read_text(encoding="utf-8")
-    if file.suffix.lower() == ".csv":
-        records: list[Mapping[str, object]] = list(csv.DictReader(text.splitlines()))
-    else:
-        stripped = text.strip()
-        if stripped.startswith("["):
-            records = json.loads(stripped)
-        else:
-            records = [json.loads(line) for line in text.splitlines() if line.strip()]
-    return [ObservedJob.from_record(record) for record in records]
+    return [ObservedJob.from_record(record) for record in read_job_records(path)]
 
 
 @dataclass(frozen=True)

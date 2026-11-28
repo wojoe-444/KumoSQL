@@ -202,6 +202,8 @@ class Tool:
     run: Callable[[Any, dict], Answer]
     #: True for a tool that can reach BigQuery when asked to (it never does so by default)
     open_world: bool = False
+    #: True for a tool that answers from the asset index file alone, without a loaded project (``--asset-index``)
+    standalone: bool = False
 
     def definition(self) -> dict:
         """The ``tools/list`` entry: read-only; closed-world unless the tool can reach BigQuery on request."""
@@ -252,13 +254,15 @@ class Tool:
 REGISTRY: dict[str, Tool] = {}
 
 
-def tool(name: str, title: str, description: str, properties: dict[str, dict] | None = None, required: tuple[str, ...] = (), *, open_world: bool = False):
-    """Register ``function(session, arguments) -> Answer`` as the tool ``name`` (``open_world``: it can reach BigQuery when asked)."""
+def tool(name: str, title: str, description: str, properties: dict[str, dict] | None = None, required: tuple[str, ...] = (), *,
+         open_world: bool = False, standalone: bool = False):
+    """Register ``function(session, arguments) -> Answer`` as the tool ``name`` (``open_world``: it can reach BigQuery when asked;
+    ``standalone``: it can answer from an asset index file with no project loaded)."""
 
     def register(function: Callable[[Any, dict], Answer]) -> Callable[[Any, dict], Answer]:
         if name in REGISTRY:
             raise ValueError(f"tool {name!r} is registered twice")
-        REGISTRY[name] = Tool(name, title, description, dict(properties or {}), tuple(required), function, open_world)
+        REGISTRY[name] = Tool(name, title, description, dict(properties or {}), tuple(required), function, open_world, standalone)
         return function
 
     return register
