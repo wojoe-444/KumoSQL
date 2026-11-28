@@ -238,7 +238,8 @@ def test_a_call_while_the_index_is_warming_says_index_warming_with_a_percentage(
     assert not failed and body["table"] == "p.ds.node_1" and "index" not in body
 
 
-def test_a_call_in_the_middle_of_the_trace_reports_the_stage_and_a_percentage_between_the_ends(tmp_path, monkeypatch):
+@pytest.mark.parametrize("reuse", [True, False], ids=["cache", "no-cache"])
+def test_a_call_in_the_middle_of_the_trace_reports_the_stage_and_a_percentage_between_the_ends(tmp_path, monkeypatch, reuse):
     project = write_project(tmp_path / "proj", definitions(6))
     reached, release = threading.Event(), threading.Event()
     real = pipeline_module.qualify
@@ -253,7 +254,7 @@ def test_a_call_in_the_middle_of_the_trace_reports_the_stage_and_a_percentage_be
 
     monkeypatch.setattr(pipeline_module, "qualify", stalled)
     session = Session(loader=lambda: load_project(project), root=project)
-    index = mcp_cache.Index(session, cache=None, wait_seconds=0, log=lambda _t: None)
+    index = mcp_cache.Index(session, cache=None, wait_seconds=0, log=lambda _t: None, reuse=reuse)
     server = mcp_server.AgentServer(session)
     index.start()
     try:
@@ -277,6 +278,35 @@ def test_a_call_waits_for_a_build_that_finishes_within_the_wait_and_then_answers
     threading.Timer(0.2, release.set).start()
     body, failed = ask(server, "describe_table", table="node_1")  # blocks until the build is done, then answers
     assert not failed and body["table"] == "p.ds.node_1"
+
+
+def test_no_cache_analyses_cold_every_time_and_reads_saves_or_reuses_nothing_even_after_an_edit(tmp_path, monkeypatch):
+    project = write_project(tmp_path / "proj", definitions(6))
+    cache = tmp_path / "cache"
+    warm, _ = start(project, cache)  # a saved index exists, and --no-cache must neither read nor replace it
+    saved = {path.name: path.read_bytes() for path in cache.iterdir()}
+    counter = Counter(monkeypatch)
+    session = Session(loader=lambda: load_project(project), root=project)
+    index = mcp_cache.Index(session, cache=mcp_cache.cache_file(cache, project), watch=lambda: mcp_cache.project_files(project),
+                            wait_seconds=60, log=lambda _t: None, reuse=False)
+    assert index.cache is None and session.load_memo_factory is None and session.result_memo_factory is None
+    server = mcp_server.AgentServer(session)
+    index.start()
+    assert index.wait_ready(60)
+    memo = index.memo
+    assert counter.calls == 7 and len(memo.traced) == 7 and memo.reused == [] and memo.closures is None and memo.entries == {}
+    assert getattr(session.pipeline(), "result_memo", None) is None
+    status = index.status()
+    assert (status["cache"], status["results_cache"], status["last_traced"], status["last_reused"], status["percent"]) == ("off", "off", 7, 0, 100)
+    assert "last_files_replayed" not in status and "last_profiles_replayed" not in status  # no file effect or result memo ran
+    assert answers(server, 6) == answers(warm, 6)
+
+    counter.calls = 0
+    (project / "definitions" / "node_6.sqlx").write_text(definitions(6, {6: ", 1 AS one"})["node_6.sqlx"])
+    body, failed = ask(server, "describe_table", table="node_6")  # the edit is still noticed and rebuilt
+    assert not failed and "one" in json.dumps(body)
+    assert counter.calls == 7 and index.memo.reused == []  # every model again, not just node_6: nothing was kept in memory
+    assert {path.name: path.read_bytes() for path in cache.iterdir()} == saved
 
 
 def test_percent_follows_the_trace_and_never_goes_backwards(tmp_path):
@@ -399,7 +429,7 @@ def test_a_cache_folder_inside_the_project_is_not_mistaken_for_an_edit(tmp_path)
     assert index.check_for_edits() is False
 
 
-def test_the_cache_option_and_the_warm_start_flags_are_wired_into_the_command(tmp_path):
+def test_the_cache_option_and_the_warm_start_flags_are_wired_into_the_command(tmp_path, monkeypatch):
     import io
     import sys
 
@@ -417,12 +447,22 @@ def test_the_cache_option_and_the_warm_start_flags_are_wired_into_the_command(tm
         assert json.loads(reply["result"]["content"][0]["text"])["table"] == "p.ds.node_1"
     assert mcp_cache.cache_file(cache, project).is_file()
     no_cache = tmp_path / "none"
+    built = []
+    real = mcp_cache.Index.__init__
+
+    def recorded(self, *args, **kwargs):
+        built.append(kwargs)
+        real(self, *args, **kwargs)
+
+    monkeypatch.setattr(mcp_cache.Index, "__init__", recorded)
     sys.stdin, sys.stdout = io.StringIO(request), io.StringIO()
     try:
         mcp_server.main([str(project), "--cache-dir", str(no_cache), "--no-cache", "--warm-wait", "60"])
+        reply = json.loads(sys.stdout.getvalue())
     finally:
         sys.stdin, sys.stdout = old_in, old_out
-    assert not no_cache.exists()
+    assert json.loads(reply["result"]["content"][0]["text"])["table"] == "p.ds.node_1"
+    assert not no_cache.exists() and built[0]["cache"] is None and built[0]["reuse"] is False
 
 
 # ------------------------------------------------------------------ the public project

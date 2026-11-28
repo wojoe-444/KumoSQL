@@ -1585,6 +1585,14 @@ class _Analysis:
             units[key] = ([(key, own, key in partial_outputs)] if own is not None else []) + [
                 (writer, written_query, True) for writer, written_query in writes_into.get(key, ())
             ]
+        # Models whose trace made every table they read an opaque reader: a saved trace must say so even when those
+        # tables were opaque already (kumosql.trace_memo), because what made them so before may not next time.
+        opaque_by: set[str] = set()
+
+        def reads_opaque(key: str) -> None:
+            opaque_readers_of.update(upstream.get(key, ()))
+            opaque_by.add(key)
+
         replay = None
         memo = getattr(pipeline, "trace_memo", None)
         if memo is not None:
@@ -1593,9 +1601,12 @@ class _Analysis:
             replay = memo.start(
                 TraceState(
                     pipeline, order, upstream, records, direct, outputs, schema, consumed, conditions, star_branch_tables,
-                    template_reads, diagnostics, opaque_readers_of, sqlglot_schema, spellings, _add_table,
+                    template_reads, diagnostics, opaque_readers_of, sqlglot_schema, spellings, _add_table, opaque_by=opaque_by,
                 ),
                 [text for model in pipeline.models.values() for text in (model.sql, *model.scripts) if _PROCEDURE_WORD.search(text) or _TABLE_FUNCTION_WORD.search(text)],
+                # Only a MERGE or INSERT that puts columns into another table couples two models' traces. A DELETE,
+                # UPDATE, TRUNCATE or DDL into a model or declared source (in ``written``) adds table-level parents only,
+                # which each model's key holds; a written source joins the order but is never traced (kumosql.trace_memo).
                 eligible=not writes_into and not positional,
             )
         for key in order:
@@ -1603,7 +1614,7 @@ class _Analysis:
             if replay is not None and replay.enter(key, traceable=bool(units[key])):
                 continue  # a saved trace of this model was replayed: its inputs are unchanged (kumosql.trace_memo)
             if not units[key]:
-                opaque_readers_of.update(upstream.get(key, ()))
+                reads_opaque(key)
                 continue
             for unit, (writer, query, partial) in enumerate(units[key]):
                 excepted: set[ColumnRef] = set()
@@ -1623,7 +1634,7 @@ class _Analysis:
                     )
                 except Exception as exc:
                     diagnostics.append(PipelineDiagnostic(writer, "qualify_error", str(exc).splitlines()[0]))
-                    opaque_readers_of.update(upstream.get(key, ()))
+                    reads_opaque(key)
                     continue
 
                 by_name_problems: list[str] = []
@@ -1678,7 +1689,7 @@ class _Analysis:
                             "that branch may fill are unknown (with the sources the other branches give), the rest are traced"
                         )
                     diagnostics.append(PipelineDiagnostic(writer, "unexpanded_star", star_gap))
-                    opaque_readers_of.update(upstream.get(key, ()))
+                    reads_opaque(key)
 
                 # Drop CTE and subquery columns nothing reads (``SELECT *`` in a
                 # CTE otherwise counts every column as used), then collect reads.
@@ -1900,7 +1911,7 @@ class _Analysis:
                         kept = frozenset(src for src in record.sources if _last_part(src.table) not in hidden)
                         records[ref] = replace(record, sources=kept, status="unknown", transform="unknown", reason="temporary_table")
                         direct[ref] = kept
-                    opaque_readers_of.update(upstream.get(key, ()))
+                    reads_opaque(key)
                 if skipped_columns:
                     diagnostics.append(
                         PipelineDiagnostic(

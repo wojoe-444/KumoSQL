@@ -186,7 +186,10 @@ class Session:
                 except PipelineLoadError as exc:
                     self.load_error = str(exc)
                 except Exception as exc:  # noqa: BLE001 - a bad project must not stop the server
-                    self.load_error = f"the project could not be loaded ({type(exc).__name__})"
+                    from .mcp_answers import report_failure
+
+                    place = report_failure("the project could not be loaded", exc)
+                    self.load_error = f"the project could not be loaded ({type(exc).__name__} at {place}; the redacted traceback is in ui.log)"
             return self._pipeline
 
     def warm(self, stage: Callable[[str], None] | None = None) -> None:
@@ -215,7 +218,9 @@ class Session:
             if outside is not None:
                 outside.warm()
         except Exception as exc:  # noqa: BLE001 - the first question computes it again and reports what failed
-            print(f"kumosql mcp: warm-up stopped ({type(exc).__name__})", file=sys.stderr)
+            from .mcp_answers import report_failure
+
+            report_failure("warm-up stopped", exc, then="the first question computes it again and reports what failed")
 
     def adopt(self, other: "Session") -> None:
         """Take over the project and everything computed for it from ``other`` (a session built for the edited project)."""

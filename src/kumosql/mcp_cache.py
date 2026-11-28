@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 from . import load_memo, result_memo
-from .mcp_answers import Answer, render
+from .mcp_answers import Answer, render, report_failure
 from .mcp_session import Session
 from .trace_memo import FORMAT, TraceMemo
 from .resilience import read_bytes_shared, replace_file
@@ -272,8 +272,11 @@ class Index:
     """Builds the analysis in the background, answers ``index warming`` until it is ready, and rebuilds after edits.
 
     ``session`` is the server's :class:`~kumosql.mcp_session.Session`. ``cache`` is the saved file (``None``: save
-    nothing). ``watch`` lists the project's files (``None``: edits are not looked for). ``wait_seconds`` is how long
-    a tool call waits for a build in progress before answering ``index warming``.
+    nothing; what a build did is still reused in memory by the rebuild after an edit). ``watch`` lists the project's files
+    (``None``: edits are not looked for). ``wait_seconds`` is how long a tool call waits for a build in progress before
+    answering ``index warming``. ``reuse=False`` (the server's ``--no-cache``) makes every build, the rebuild after an edit
+    included, a cold analysis: no trace, file effect or result is read, kept in memory, replayed or saved, and ``cache`` is
+    ignored; the trace still counts its progress for ``index warming, N% done``.
     """
 
     def __init__(
@@ -286,8 +289,11 @@ class Index:
         wait_seconds: float = DEFAULT_WAIT_SECONDS,
         clock: Callable[[], float] = time.monotonic,
         log: Callable[[str], None] | None = None,
+        reuse: bool = True,
     ) -> None:
         self.session = session
+        self.reuse = reuse
+        cache = cache if reuse else None
         self.cache = cache
         self._watch = watch
         self.refresh_interval = max(0.0, refresh_interval)
@@ -337,14 +343,19 @@ class Index:
                 self.results_state = "ignored"
                 self._log("the saved files and results are unreadable or from another version; they are ignored and will be written again")
         session.index = self
-        session.trace_memo_factory = self.new_memo
-        session.load_memo_factory = self.new_load_memo
-        session.result_memo_factory = self.new_results
+        self._attach(session)
 
     # -- the memo every build uses
 
+    def _attach(self, session: Session) -> None:
+        """Give a session the memos its build uses: all three, or (``reuse=False``) only a trace memo that counts progress."""
+
+        session.trace_memo_factory = self.new_memo
+        session.load_memo_factory = self.new_load_memo if self.reuse else None
+        session.result_memo_factory = self.new_results if self.reuse else None
+
     def new_memo(self) -> TraceMemo:
-        self.memo = TraceMemo(self._entries, self._fingerprint, on_finish=self._save)
+        self.memo = TraceMemo(self._entries, self._fingerprint, on_finish=self._save) if self.reuse else TraceMemo(reuse=False)
         return self.memo
 
     def new_load_memo(self) -> load_memo.LoadMemo:
@@ -423,7 +434,7 @@ class Index:
             target.warm(self._set_stage)
         except Exception as exc:  # noqa: BLE001 - a failed build must never leave the server waiting
             failed = True
-            self._log(f"the index build stopped ({type(exc).__name__}); questions compute what they need")
+            report_failure("the index build stopped", exc, echo=self._log, then="questions compute what they need")
         finally:
             memo = getattr(target._pipeline, "trace_memo", None)
             traced, reused = (len(memo.traced), len(memo.reused)) if memo is not None else (0, 0)
@@ -521,9 +532,7 @@ class Index:
                 rules=self.session.rules_paths,
                 reconcile_results=self.session.reconcile_paths,
             )
-            fresh.trace_memo_factory = self.new_memo
-            fresh.load_memo_factory = self.new_load_memo
-            fresh.result_memo_factory = self.new_results
+            self._attach(fresh)
             threading.Thread(target=self._build, args=(fresh, True), name="kumosql-mcp-refresh", daemon=True).start()
         return True
 
