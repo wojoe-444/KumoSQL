@@ -359,7 +359,19 @@ def pipeline_main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--fetch-schema",
         action="store_true",
-        help="Look up columns of tables the project does not define in BigQuery (off by default: nothing reaches the network otherwise)",
+        help="Look up columns of tables the project does not define in BigQuery, and read the definitions of the views it reads "
+        "so lineage continues through them (off by default: nothing reaches the network otherwise)",
+    )
+    parser.add_argument("--fetch-views-billed", action="store_true", help="With --fetch-schema: also ask INFORMATION_SCHEMA.VIEWS (a billed query, at least 10 MB per dataset, dry-run first "
+        "and under the byte cap in Settings) for the views the free tables.get call could not define")
+    parser.add_argument(
+        "--job-sql",
+        type=Path,
+        action="append",
+        metavar="PATH",
+        help="A job folder (one SQL script per scheduled job plus a jobs.yaml manifest) or a BigQuery job-history export "
+        "(JSON, JSON lines or CSV): its statements are loaded as models beside the project, so lineage continues from a "
+        "declaration into the job step that writes its table. Repeatable. Nothing is contacted.",
     )
     parser.add_argument("--min-nodes", type=int, default=12, help="Smallest SELECT subtree to report as a duplicate")
     parser.add_argument(
@@ -428,6 +440,11 @@ def pipeline_main(argv: list[str] | None = None) -> int:
         from . import schema_fetch
 
         os.environ[schema_fetch.ENV] = "1"
+    if args.fetch_views_billed:
+        from . import schema_fetch
+
+        if not schema_fetch.enabled():
+            parser.error("--fetch-views-billed needs --fetch-schema (or KUMOSQL_SCHEMA_FETCH=1)")
     if args.assess and not args.target:
         parser.error("--assess needs --target")
     if bool(args.root) == bool(args.git):
@@ -461,6 +478,17 @@ def pipeline_main(argv: list[str] | None = None) -> int:
     except PipelineLoadError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    if args.job_sql:
+        from .job_sql import JobSqlError, load_into
+
+        try:
+            pipeline = load_into(pipeline, args.job_sql)
+        except JobSqlError as exc:
+            parser.error(f"--job-sql: {exc}")
+    from . import view_definitions
+
+    # Views the project reads: their definitions become models when the schema lookup is on (nothing is asked otherwise).
+    pipeline = view_definitions.attach(pipeline, billed=args.fetch_views_billed)
     boundary = boundary_session = None
     if boundary_spec is not None:
         from . import boundary_report

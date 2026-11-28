@@ -108,6 +108,9 @@ class Pipeline:
     column_doc_unread: dict[str, list[tuple[str, str, str, str]]] = field(default_factory=dict)
     #: unique keys a declaration states for a source (``assertions: {uniqueKey}`` or ``uniqueKey`` in ``declare({...})``), by source key
     source_unique_keys: dict[str, tuple[tuple[str, ...], ...]] = field(default_factory=dict)
+    #: BigQuery table types known for tables the project reads (``VIEW``, ``MATERIALIZED_VIEW``, ``TABLE``, ...), by table
+    #: key; a view with no model is where a trace stops as ``opaque_view`` (see kumosql.view_definitions)
+    table_types: dict[str, str] = field(default_factory=dict)
 
     # ------------------------------------------------------------------ graph
 
@@ -150,6 +153,7 @@ class Pipeline:
 
     def __setstate__(self, state: dict) -> None:
         self.__dict__.update(state)
+        self.__dict__.setdefault("table_types", {})  # saved before table types were kept
         analysis = self.__dict__.get("_analysis")
         if analysis is not None and not all(hasattr(analysis, key) for key in ("statement_reads", "statement_writes")):
             self._analysis = None  # older saved projects need the statement tables recomputed
@@ -333,7 +337,8 @@ class Pipeline:
 
         ``unknown`` lists every column on the path whose inputs could not be
         determined (a failed or unparsed model, an unexpanded ``SELECT *``,
-        an ambiguous reference), so a result with unknowns is a lower bound.
+        an ambiguous reference, a view whose definition is not loaded:
+        ``opaque_view``), so a result with unknowns is a lower bound.
         """
 
         analysis = self._analyse()
@@ -350,11 +355,22 @@ class Pipeline:
                 continue
             seen.add(item)
             record, hop = _one_hop(analysis.records, item)
+            model = self.models.get(item.table)
             if record is None:
                 reason = analysis.untraced_reason(item, self.models)
+                if not reason and item.table not in self.models:
+                    from .view_definitions import is_opaque_view
+
+                    if is_opaque_view(self, item.table):
+                        reason = "opaque_view"  # a view whose definition is not loaded: its columns come from tables not seen
                 if reason:
                     unknown[item] = reason
-                    hops.append(TraceHop(item, item.table, "unknown", "unknown", filters_unknown=True, reason=reason))
+                    hops.append(
+                        TraceHop(
+                            item, item.table, "unknown", "unknown", filters_unknown=True, reason=reason,
+                            job_id=model.job_id if model else None, step=model.job_step if model else None,
+                        )
+                    )
                 else:
                     sources.add(item)
                 continue
@@ -364,7 +380,7 @@ class Pipeline:
                 filters_unknown.add(item.table)
             else:
                 filters.update(dict.fromkeys((item.table, found) for found in record.filters))
-            hops.append(_trace_hop(item, record, hop))
+            hops.append(_trace_hop(item, record, hop, model))
             pending.extend(sorted(hop))
         seen.discard(column)
         return ColumnTrace(
@@ -903,6 +919,10 @@ class Pipeline:
                     "identity": model.identity.to_json() if model.identity else None,
                     "model_kind": model.kind,
                     "asset": model.asset_identity.to_json() if model.asset_identity else None,
+                    # a statement of a scheduled job loaded beside the project (kumosql.job_sql)
+                    **({"job_id": model.job_id, "step": model.job_step} if model.job_id is not None else {}),
+                    # a view definition read from BigQuery (kumosql.view_definitions)
+                    **({"fetched_from": model.fetched_from, "fetched_at": model.fetched_at} if model.fetched_from else {}),
                 }
                 for key, model in sorted(self.models.items())
             },
@@ -2281,8 +2301,13 @@ def _narrows(record: ColumnLineage | None) -> bool:
     )
 
 
-def _trace_hop(column: ColumnRef, record: ColumnLineage, sources: frozenset[ColumnRef]) -> TraceHop:
-    """One step of a trace: how ``column`` is computed in its model (``record``), from ``sources`` one hop back."""
+def _trace_hop(
+    column: ColumnRef, record: ColumnLineage, sources: frozenset[ColumnRef], model: Model | None = None
+) -> TraceHop:
+    """One step of a trace: how ``column`` is computed in its model (``record``), from ``sources`` one hop back.
+
+    A model read from a scheduled job (``kumosql.job_sql``) names the job and its step on the hop.
+    """
 
     return TraceHop(
         column=column,
@@ -2297,6 +2322,8 @@ def _trace_hop(column: ColumnRef, record: ColumnLineage, sources: frozenset[Colu
         partition_keys=record.partition_keys,
         steps=record.steps,
         reason=record.reason,
+        job_id=model.job_id if model is not None else None,
+        step=model.job_step if model is not None else None,
     )
 
 
