@@ -21,7 +21,8 @@ are returned per kind, never a row a rule already explains.
 explains any row, or that explains far more rows than when it was verified.
 
 Every generated query passes :func:`kumosql.sql_validation.validate_readonly_query` before it runs,
-on both engines, including its 20,000-character limit: a comparison too wide for it is refused with
+on both engines and read in that engine's dialect (on DuckDB ``"name"`` is a column, not a string),
+including its 20,000-character limit: a comparison too wide for it is refused with
 a message that says how to narrow it, never sent unchecked.
 """
 
@@ -104,15 +105,16 @@ def _literal(text: str) -> str:
 _NARROW = "Compare fewer columns (--ignore), leave sample keys off, or shorten the --left/--right SQL"
 
 
-def _readonly(sql: str, what: str = "the comparison query", narrow: str = _NARROW) -> None:
-    """The check every query KumoSQL runs passes, with its length limit stated plainly when that is what fails."""
+def _readonly(sql: str, what: str = "the comparison query", narrow: str = _NARROW, *, dialect: str = "bigquery") -> None:
+    """The check every query KumoSQL runs passes, read in the engine's ``dialect``, with its length limit stated
+    plainly when that is what fails."""
 
     if len(sql) > MAX_QUERY_CHARS:
         raise ReconcileError(
             f"{what} is {len(sql):,} characters, over the {MAX_QUERY_CHARS:,}-character limit on every "
             f"read-only query KumoSQL runs. {narrow}")
     try:
-        validate_readonly_query(sql)
+        validate_readonly_query(sql, dialect=dialect)
     except ValueError:
         raise ReconcileError(f"{what} did not pass the read-only check, so it was not run") from None
 
@@ -259,15 +261,15 @@ def _label(text: str) -> str:
     return text if len(text) <= MAX_LABEL else text[:MAX_LABEL] + "…"
 
 
-def _query(text: str, flag: str) -> str:
-    """A read-only query ready to sit inside parentheses: checked, trailing semicolons dropped."""
+def _query(text: str, flag: str, dialect: str) -> str:
+    """A read-only query in ``dialect`` ready to sit inside parentheses: checked, trailing semicolons dropped."""
 
     sql = text.strip()
     try:
-        validate_readonly_query(sql)
+        validate_readonly_query(sql, dialect=dialect)
     except ValueError as exc:
         raise ReconcileError(f"{flag}: {exc}") from None
-    tokens = sqlglot.tokenize(sql, read="bigquery")
+    tokens = sqlglot.tokenize(sql, read=dialect)
     while tokens and tokens[-1].token_type == TokenType.SEMICOLON:
         sql = sql[:tokens.pop().start].rstrip()
     return sql
@@ -282,13 +284,13 @@ def resolve_input(spec: str, executor, side: str = "left", flag: str | None = No
     text = spec.strip()
     if _QUERY_START.match(text):
         # On their own lines, so a trailing -- comment in the query cannot swallow the closing parenthesis.
-        return Input(_label(text), "query", f"(\n{_query(text, flag)}\n)")
+        return Input(_label(text), "query", f"(\n{_query(text, flag, executor.dialect)}\n)")
     if text.lower().endswith(".sql"):
         try:
             body = Path(text).read_text(encoding="utf-8-sig")
         except (OSError, UnicodeError) as exc:
             raise ReconcileError(f"{flag}: the SQL file {text} cannot be read ({type(exc).__name__})") from None
-        return Input(_label(text), "file", f"(\n{_query(body, flag)}\n)")
+        return Input(_label(text), "file", f"(\n{_query(body, flag, executor.dialect)}\n)")
     table = text.strip("`")
     return Input(table, "table", executor.table_sql(table), table)
 
@@ -1020,7 +1022,7 @@ def plan_reconcile(left: str, right: str, keys: Iterable[str] | str, executor, *
                 column_explanations, notes, include_samples, sample_limit, standalone,
                 walk.source if walk else None, differs=differs, comparisons=comparisons, float_tolerance=defaults)
     plan.sql = _build_sql(plan, rule_sql, needed)
-    _readonly(plan.sql)
+    _readonly(plan.sql, dialect=plan.dialect)
     return plan
 
 
@@ -1035,7 +1037,7 @@ def estimate_bytes(plan: Plan, executor) -> int | None:
 
     if not hasattr(executor, "estimate"):
         return None
-    _readonly(plan.sql)
+    _readonly(plan.sql, dialect=plan.dialect)
     return _wrapped(executor.estimate, plan.sql)
 
 
@@ -1182,7 +1184,7 @@ def _result(plan: Plan, row: dict, executor) -> ReconcileResult:
 
 
 def _execute(plan: Plan, executor) -> dict:
-    _readonly(plan.sql)
+    _readonly(plan.sql, dialect=plan.dialect)
     rows = executor.run(plan.sql)
     return rows[0] if rows else {}
 

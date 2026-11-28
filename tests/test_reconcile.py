@@ -296,7 +296,7 @@ def test_a_comparison_too_wide_for_the_read_only_check_is_refused_not_sent(db):
 def test_the_generated_query_is_one_read_only_statement(db):
     sql = build_reconcile_sql("orders_v1", "orders_v2", "order_id", DuckDBExecutor(db), crosswalk=MAP,
                               rules=[REFUNDS, TESTS], include_samples=True)
-    validate_readonly_query(sql)
+    validate_readonly_query(sql, dialect="duckdb")
     assert sql.count("FULL OUTER JOIN") == 1 and "IS DISTINCT FROM" in sql
     assert "CASE WHEN NOT kumo_mis THEN 0 WHEN kumo_p1 THEN 1 WHEN kumo_p2 THEN 2 ELSE 0 END" in sql
 

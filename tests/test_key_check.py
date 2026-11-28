@@ -182,7 +182,7 @@ def test_the_generated_query_is_one_read_only_select_that_passes_the_sql_guards(
             build_key_check_sql("orders", "customer_id,region", DuckDBExecutor(db), join="customers",
                                 on="customer_id=id", include_samples=True)]
     for sql in duck:
-        validate_readonly_query(sql)
+        validate_readonly_query(sql, dialect="duckdb")
         assert sql_guard_problems(sql, "duckdb") == [] and "FULL" not in sql.upper().split("FROM", 1)[1]
     FakeBigQuery(db, monkeypatch)
     executor = BigQueryExecutor("bill-proj", 50_000_000)
