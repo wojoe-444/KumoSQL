@@ -83,7 +83,7 @@ def test_the_server_lists_its_read_only_tools_and_keeps_the_profile_resources(tm
     tools = rpc(server, "tools/list")["result"]["tools"]
     assert [tool["name"] for tool in tools] == [
         "describe_table", "trace_column", "impact", "find_existing", "find_tables", "compare_queries", "check_query", "profile_table", "list_tables", "clean_query", "project_checks", "join_profile", "rows_filtered", "deployed_status",
-        "writers", "readers", "freshness", "owner", "where_defined", "references"]
+        "writers", "readers", "freshness", "owner", "where_defined", "references", "check_malloy"]
     for tool in tools:
         assert tool["annotations"]["readOnlyHint"]
         # only the tools that can ask BigQuery (a dry run, on request) say so

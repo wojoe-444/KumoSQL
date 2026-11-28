@@ -11,7 +11,7 @@ with ``run=true``, under the byte cap). An answer quotes names, SQL and table va
 
 Tools: ``describe_table``, ``trace_column``, ``impact``, ``find_existing`` (:mod:`kumosql.mcp_tools`), ``find_tables``
 (:mod:`kumosql.mcp_find`), ``compare_queries`` (:mod:`kumosql.mcp_compare`), ``check_query`` (:mod:`kumosql.mcp_preflight`)
-``profile_table`` (:mod:`kumosql.mcp_profile`), ``join_profile`` (:mod:`kumosql.mcp_join_profile`) and ``list_tables`` (:mod:`kumosql.mcp_list`), ``clean_query`` (:mod:`kumosql.mcp_clean`) ``project_checks`` (:mod:`kumosql.project_checks`) ``rows_filtered`` (:mod:`kumosql.mcp_rows`) and ``deployed_status`` (:mod:`kumosql.mcp_deployed`),
+``profile_table`` (:mod:`kumosql.mcp_profile`), ``join_profile`` (:mod:`kumosql.mcp_join_profile`) and ``list_tables`` (:mod:`kumosql.mcp_list`), ``clean_query`` (:mod:`kumosql.mcp_clean`) ``project_checks`` (:mod:`kumosql.project_checks`) ``rows_filtered`` (:mod:`kumosql.mcp_rows`), ``deployed_status`` (:mod:`kumosql.mcp_deployed`), ``check_malloy`` (:mod:`kumosql.malloy_check`),
 and the asset-index questions ``writers``, ``readers``, ``freshness``, ``owner``, ``where_defined`` and ``references`` (:mod:`kumosql.mcp_assets`),
 which read ``--asset-index FILE`` read-only and answer with no project loaded. A new tool is one
 function registered with :func:`kumosql.mcp_answers.tool` in a module listed in ``TOOL_MODULES``.
@@ -36,7 +36,7 @@ from .mcp_session import Session, load_project, parse_assumed_grain
 from .schema_snapshot import SchemaSnapshotError, check_schema_snapshot
 
 #: modules that register tools; each workstream adds its own here
-TOOL_MODULES = ("kumosql.mcp_tools", "kumosql.mcp_find", "kumosql.mcp_compare", "kumosql.mcp_preflight", "kumosql.mcp_profile", "kumosql.mcp_list", "kumosql.mcp_clean", "kumosql.project_checks", "kumosql.mcp_join_profile", "kumosql.mcp_rows", "kumosql.mcp_deployed", "kumosql.mcp_assets")
+TOOL_MODULES = ("kumosql.mcp_tools", "kumosql.mcp_find", "kumosql.mcp_compare", "kumosql.mcp_preflight", "kumosql.mcp_profile", "kumosql.mcp_list", "kumosql.mcp_clean", "kumosql.project_checks", "kumosql.mcp_join_profile", "kumosql.mcp_rows", "kumosql.mcp_deployed", "kumosql.mcp_assets", "kumosql.malloy_check")
 
 INSTRUCTIONS = (
     "Questions about one loaded data project, one small answer per call (about 2 KB). "
@@ -58,6 +58,7 @@ INSTRUCTIONS = (
     "project's code): who writes and reads a table with each edge's origin and confidence, when it was last loaded, who owns it, which tables compute "
     "a column, and every place a table is named; each names the job history it could not see. People in job history are pseudonymised unless the server "
     "was started with --principals show. "
+    "check_malloy: is a Malloy model's primary_key the grain of its table, and does each join_one match one row (contradicted, unconfirmed or confirmed by the evidence held; structural problems too). "
     "Every answer states what it could not determine and why, and names a next step; "
     "'more' says which argument (offset, max_bytes) returns the rest. "
     "All tools are read-only of your project. None makes a network call unless asked: check_query with dry_run=true and profile_table or join_profile with "
