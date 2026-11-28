@@ -325,12 +325,16 @@ def test_the_sidecar_file_may_be_yaml(tmp_path):
 
 def test_the_server_options_are_wired_to_the_loader(tmp_path, monkeypatch):
     seen = {}
-    monkeypatch.setattr(mcp_server, "load_project", lambda root, schema, attributes, docs: seen.update(attributes=attributes, docs=docs) or load_sqlx_project(root))
+    monkeypatch.setattr(
+        mcp_server, "load_project",
+        lambda root, schema, attributes, docs, job_sql, views_billed: seen.update(attributes=attributes, docs=docs, job_sql=job_sql, views_billed=views_billed) or load_sqlx_project(root),
+    )
     monkeypatch.setattr(mcp_server.profile_mcp, "serve", lambda server, *_: server.session.pipeline())
     monkeypatch.setattr(mcp_server.mcp_cache, "Index", lambda session, **kw: type("I", (), {"start": lambda self: None})())
     project = write_project(tmp_path / "project", FILES)
     mcp_server.main([str(project), "--column-attributes", str(tmp_path / "a.json"), "--docs", str(tmp_path / "d1"), "--docs", str(tmp_path / "d2"), "--no-cache"])
     assert seen["attributes"] == tmp_path / "a.json" and seen["docs"] == [tmp_path / "d1", tmp_path / "d2"]
+    assert seen["job_sql"] == [] and seen["views_billed"] is False  # no job SQL, and no billed view lookup, unless asked
 
 
 def test_a_missing_docs_folder_is_named(tmp_path):

@@ -390,3 +390,26 @@ def test_agent_server_loader_takes_job_sql():
     pipeline = load_project(DATAFORM, job_sql=[JOBS])
 
     assert pipeline.models["shop-legacy.sandbox.orders_daily"].job_step == 2
+
+
+def test_agent_server_options_reach_the_loader(monkeypatch):
+    from kumosql import mcp_server
+
+    seen = {}
+    monkeypatch.setattr(
+        mcp_server, "load_project",
+        lambda root, schema, attributes, docs, job_sql, views_billed: seen.update(job_sql=job_sql, views_billed=views_billed) or load_sqlx_project(root),
+    )
+    monkeypatch.setattr(mcp_server.profile_mcp, "serve", lambda server, *_: server.session.pipeline())
+    mcp_server.main([str(DATAFORM), "--job-sql", str(JOBS), "--job-sql", str(HISTORY), "--fetch-views-billed", "--no-cache"])
+
+    assert seen == {"job_sql": [JOBS, HISTORY], "views_billed": True}
+
+
+def test_agent_server_names_a_bad_job_folder_at_start(tmp_path, capsys):
+    from kumosql import mcp_server
+
+    with pytest.raises(SystemExit) as raised:
+        mcp_server.main([str(DATAFORM), "--job-sql", str(tmp_path), "--no-cache"])
+    assert raised.value.code == 2
+    assert "--job-sql: job folder" in capsys.readouterr().err
