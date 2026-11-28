@@ -51,7 +51,7 @@ The result removes `WHERE 1 = 1`: that condition is always true and filters out 
 
 The tool reads and checks the SQL without running it against your `orders` table. You do not need to create that table for this example.
 
-To see what any command does without running it, add `--help`: it only prints text. Most commands only read and print. A file is written only when you pass an option that names it (`-o`, `--output`, `--patch`), and `reduce-project --write` is the only option that edits a project folder. `consolidate-tables` is a read-only preview with no option to write. The [full guide](../docs/getting-started.md) lists the details.
+To see what any command does without running it, add `--help`: it only prints text. Most commands only read and print. A file is written only when you pass an option that names it (`-o`, `--output`, `--patch`), and only three options edit a project folder: `reduce-project --write`, `rename-asset --apply` and `sqlx-config edit --apply`. `consolidate-tables` is a read-only preview with no option to write. The [full guide](../docs/getting-started.md) lists the details.
 
 `proven` means the checker established equivalent results under its supported semantics. `unchanged` means no rewrite happened. Other labels need review; the rewrite command exits with status 3 for untrusted output. See [rewrite rules](rewrite-rules.md).
 

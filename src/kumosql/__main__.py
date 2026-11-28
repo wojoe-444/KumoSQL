@@ -51,11 +51,11 @@ def usage() -> str:
     lines += [f"  {name}" for name in COMMANDS]
     lines += ["", "Run `python -m kumosql COMMAND --help` for a command's options. --help only prints text; it never does any work.",
               "Most commands only read and print (consolidate-tables, refactor, minimize-tables, prove-*). A command writes",
-              "a file only for an option you give it: -o/--output/--patch/--csv write the file you name; reduce-project",
-              "--write and rename-asset --apply are the only options that edit a project folder (rename-asset only files",
-              "whose sha256 still matches its plan); workbook patch --apply edits the workbook file you name. q run is the",
-              "exception: it always writes the query's results, to the -o file or, without one, to a new file in the temp",
-              "folder that its summary names.",
+              "a file only for an option you give it: -o/--output/--patch/--csv and sqlx-config edit --plan write the file you",
+              "name; reduce-project --write, rename-asset --apply and sqlx-config edit --apply are the only options that edit",
+              "a project folder (rename-asset and sqlx-config only files unchanged since they were planned); workbook patch",
+              "--apply edits the workbook file you name. q run is the exception: it always writes the query's results, to the",
+              "-o file or, without one, to a new file in the temp folder that its summary names.",
               "The kumosql- prefix is optional: `python -m kumosql ui` runs kumosql-ui."]
     return "\n".join(lines)
 
