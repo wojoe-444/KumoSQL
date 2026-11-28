@@ -1,6 +1,7 @@
 """``project_checks``: what is wrong with the repository itself, before any warehouse is asked.
 
-Checks that need only the loaded project (no BigQuery, no schema snapshot, no data):
+Checks that need only the loaded project (no BigQuery, no data; the partition checks also read the schema snapshot and saved
+table metadata when the server has them):
 
 * ``declared_and_built``: a name declared as a source (``declare``, ``type: "declaration"``) that the project also builds
   as a model. Dataform rejects the duplicate action name, and the warehouse table may come from either definition.
@@ -9,6 +10,12 @@ Checks that need only the loaded project (no BigQuery, no schema snapshot, no da
 * ``declared_in_several_datasets``: one table name declared in two or more datasets. A one-argument ``ref("name")`` to it is
   ambiguous; Dataform needs the dataset too.
 * ``defined_twice``: two files that publish the same table (the loader kept the later one).
+* ``partition_not_pruned``: a model that filters a partitioned table in a way BigQuery cannot prune with
+  (``CAST(d AS STRING) IN (...)``, a function or arithmetic on the column, a subquery, an ``OR`` with another column), so
+  every run reads the whole table. ``partition_filter_required``: the same for a table that requires a partition filter,
+  which BigQuery refuses to run. The partitioning is the repository's (``partitionBy``, ``requirePartitionFilter`` in a
+  model's config) and, when the server has them, the schema snapshot's and the saved BigQuery table metadata's; a table
+  whose partitioning none of them gives is not judged (:mod:`kumosql.partition_pruning`).
 * ``ratio_reaggregated``: a model that averages or sums a ratio computed upstream (in another model, a CTE or a subquery),
   where the grain changes. A caution, not an error: the right roll-up is ``SUM(numerator) / SUM(denominator)``, and the
   example line names it when lineage finds both parts (:mod:`kumosql.ratio_check`).
@@ -19,8 +26,8 @@ Checks that need only the loaded project (no BigQuery, no schema snapshot, no da
 Identical declarations repeated are one table (the loader folds them), so they are not a finding. The same findings are one
 line in ``describe_table`` for the table concerned and a note in ``check_query`` when the draft reads such a table.
 
-What this cannot see is the warehouse: whether a table exists there, what its partitioning is, how old it is. Every answer
-says so.
+What this cannot see is the warehouse: whether a table exists there, how old it is, and the partitioning of a table that
+neither the repository nor a schema snapshot describes. Every answer says so.
 """
 
 from __future__ import annotations
@@ -31,8 +38,9 @@ from .mcp_answers import Answer, ToolError, clip, offset_wanted, tool
 from .mcp_session import Session
 
 EXAMPLES = 3
-#: the most bytes of examples one check lists, so that a long list still leaves room for the counts and the fix
-EXAMPLE_BYTES = 800
+#: the most bytes of examples one check lists, so that a long list still leaves room for the counts, the fix and the names of
+#: every check in ``checked`` within the 2,000-byte answer (only ``check=...`` lists more than ``EXAMPLES``, so only it is cut)
+EXAMPLE_BYTES = 700
 
 #: check code -> (what it means, how to fix it)
 CHECKS = {
@@ -51,6 +59,14 @@ CHECKS = {
     "defined_twice": (
         "two files publish the same table",
         "Give one of the files another name or schema; only one definition is kept.",
+    ),
+    "partition_filter_required": (
+        "model reads a table that requires a partition filter without one BigQuery accepts",
+        "Filter the partition column with constants (column >= DATE '...'); check_query on the model's SQL names the rewrite.",
+    ),
+    "partition_not_pruned": (
+        "model filters a partitioned table in a way BigQuery cannot prune",
+        "Compare the partition column itself (or through DATE, DATE_TRUNC, TIMESTAMP_TRUNC) with constants; check_query on the model's SQL names the rewrite.",
     ),
     "ratio_reaggregated": (
         "model averages or sums a ratio computed upstream (a caution)",
@@ -137,6 +153,15 @@ def _find(session: Session) -> list[Finding]:
     for item in pipeline.diagnostics:
         if item.code == "duplicate_model":
             found.append(Finding("defined_twice", "", clip(f"{item.model} {item.message}", 150)))
+
+    from . import partition_pruning
+
+    for item in partition_pruning.project_findings(session):
+        issue = item.issue
+        code = "partition_filter_required" if issue.level == "error" else "partition_not_pruned"
+        shown = clip(issue.filter, 70) if issue.filter else "no filter"
+        line = f"{short(item.model)} reads {issue.table} (partitioned on {issue.partitioning.column}): {shown} ({issue.rule})"
+        found.append(Finding(code, item.model, clip(line, 150), (issue.table,)))
     return found
 
 
@@ -211,9 +236,10 @@ def draft_notes(session: Session, keys: set[str]) -> list[tuple[str, str]]:
     "Check the project for repository problems",
     "What is wrong with the repository itself, before any warehouse is asked? Static checks on the loaded project: a name both "
     "declared as a source and built as a model, a disabled model that enabled models read, a table name declared in several "
-    "datasets, two files that publish one table, a model that averages or sums an upstream ratio (a caution), one column name "
-    "(such as revenue) that models define differently. Counts per check with three examples and the fix. It never reads the "
-    "warehouse, so whether tables exist or are stale there is not checked.",
+    "datasets, two files that publish one table, a model whose filter on a partitioned table BigQuery cannot prune with (or "
+    "refuses, when the table requires a partition filter), a model that averages or sums an upstream ratio (a caution), one "
+    "column name (such as revenue) that models define differently. Counts per check with three examples and the fix. It never "
+    "reads the warehouse, so whether tables exist or are stale there is not checked.",
     {"check": {"type": "string", "enum": list(CHECKS), "description": "Only this check's findings (the examples then list as many as fit)."}},
 )
 def project_checks(session: Session, args: dict) -> Answer:
