@@ -629,8 +629,10 @@ def read_job_folder(folder: Path, manifest: Path | None = None) -> tuple[list[Jo
     """The ``.sql`` files of ``folder`` as job definitions, with what a manifest (``jobs.yml``/``.json``) says about each.
 
     A manifest is a list (or ``{jobs: [...]}``) of ``{file, destination, project, dataset, owner, schedule, name,
-    disabled}``; ``file`` is relative to the manifest. A file the manifest names that does not exist is a problem, not
-    a guess. Returns the definitions and the problems found.
+    disabled}``; ``file`` is relative to the manifest. The ``jobs.yaml`` that ``--job-sql`` reads (:mod:`kumosql.job_sql`)
+    is read too: ``script`` for ``file``, ``job_id`` for ``name``, and ``defaults`` giving ``project`` and ``dataset`` to
+    every job that sets neither; its ``steps`` are left to the SQL, whose statements write those tables. A file the
+    manifest names that does not exist is a problem, not a guess. Returns the definitions and the problems found.
     """
 
     folder = Path(folder)
@@ -651,12 +653,15 @@ def read_job_folder(folder: Path, manifest: Path | None = None) -> tuple[list[Jo
         except Exception as exc:  # noqa: BLE001 - json and yaml raise their own families
             raise IngestError(f"{manifest.name} is not valid YAML or JSON ({type(exc).__name__})") from exc
         items = data.get("jobs") if isinstance(data, Mapping) else data
+        defaults = data.get("defaults") if isinstance(data, Mapping) and isinstance(data.get("defaults"), Mapping) else {}
         for number, item in enumerate(items or [], 1):
-            if not isinstance(item, Mapping) or not (item.get("file") or item.get("path")):
+            file = (item.get("file") or item.get("path") or item.get("script")) if isinstance(item, Mapping) else None
+            if not file:
                 problems.append(f"{manifest.name} entry {number} has no file")
                 continue
-            path = (base / str(item.get("file") or item.get("path"))).resolve()
-            entries[path.as_posix().casefold()] = dict(item)
+            path = (base / str(file)).resolve()
+            entries[path.as_posix().casefold()] = {**{key: defaults[key] for key in ("project", "dataset") if defaults.get(key)},
+                                                   **{key: value for key, value in item.items() if value not in (None, "")}, "file": str(file)}
     definitions: list[JobDefinition] = []
     seen: set[str] = set()
     for path in sorted(folder.rglob("*.sql")):
@@ -671,14 +676,14 @@ def read_job_folder(folder: Path, manifest: Path | None = None) -> tuple[list[Jo
             problems.append(f"{path.relative_to(folder).as_posix()} cannot be read")
             text = None
         definitions.append(JobDefinition(
-            path=path.relative_to(folder).as_posix(), sql=text, name=str(item.get("name") or path.stem),
+            path=path.relative_to(folder).as_posix(), sql=text, name=str(item.get("name") or item.get("job_id") or path.stem),
             destination=str(item.get("destination") or item.get("destination_table") or ""),
             project=str(item.get("project") or ""), dataset=str(item.get("dataset") or ""), owner=str(item.get("owner") or ""),
             schedule=str(item.get("schedule") or ""), disabled=bool(item.get("disabled")),
         ))
     for key, item in entries.items():
         if key not in seen:
-            problems.append(f"the manifest names {item.get('file') or item.get('path')}, which is not a .sql file in the folder")
+            problems.append(f"the manifest names {item['file']}, which is not a .sql file in the folder")
     return definitions, problems
 
 

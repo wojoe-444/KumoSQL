@@ -586,6 +586,23 @@ def test_scheduled_job_sql_folder_with_a_manifest(tmp_path):
     index.close()
 
 
+def test_the_job_sql_manifest_reads_the_same_as_for_job_sql(tmp_path):
+    # the jobs.yaml that --job-sql reads (job_id, script, defaults, steps) names the same jobs here, with its default dataset
+    index = AssetIndex.open(tmp_path / "i.sqlite")
+    I.ingest_sql_jobs(index, ROOT / "tests" / "fixtures" / "job_lineage" / "jobs", git=False)
+    asker = Asker(index, now=NOW)
+    daily = shown(asker.writers("shop-legacy.sandbox.orders_daily"))
+    assert daily["table"] == "shop-legacy.sandbox.orders_daily"
+    assert [(w["actor"], w.get("project")) for w in daily["code_writers"]] == [("daily_orders.sql", "shop-legacy")]
+    assert [d["model"] for d in daily["defined_in"]] == ["daily_orders"]
+    clean = shown(asker.writers("orders_clean"))  # unqualified in the script: the manifest's defaults qualify it
+    assert clean["table"] == "shop-legacy.sandbox.orders_clean"
+    totals = shown(asker.writers("shop-legacy.sandbox.customer_totals"))
+    assert {w["actor"] for w in totals["code_writers"]} == {"customer_totals.sql", "customer_totals_backfill.sql"}
+    assert not [g for g in index.gaps() if g["what"] == "manifest"]
+    index.close()
+
+
 # ------------------------------------------------------------------ the command line
 
 
