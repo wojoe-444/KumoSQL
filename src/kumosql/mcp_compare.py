@@ -157,7 +157,7 @@ def prove_pair(left: str, right: str, *, respect_row_order: bool, facts, timeout
     """The verdict for two queries as plain data (runs in the child). Never raises for an unprovable pair.
 
     ``searchable`` says the SMT prover ran, so the follow-up searches can; ``verifier_sql`` is the bag-comparison query of
-    ``prove-sql-equivalent --verifier-sql``; ``conditional`` is set when the SMT prover itself proved the pair only under
+    ``python -m kumosql prove-sql-equivalent --verifier-sql``; ``conditional`` is set when the SMT prover itself proved the pair only under
     conditions (a value read once per statement, such as ``CURRENT_DATE``)."""
 
     from kumo_sql_prover.statement_proof import prove_statements
@@ -220,7 +220,7 @@ def _conditional(result) -> dict:
 
 
 def find_conditions(left: str, right: str, *, facts, timeout_ms: int, wall_seconds: float) -> dict | None:
-    """``prove-sql-equivalent --conditional``, with the project's facts assumed (a declared fact is never a condition).
+    """``python -m kumosql prove-sql-equivalent --conditional``, with the project's facts assumed (a declared fact is never a condition).
 
     ``None`` when no set of conditions proves the pair."""
 
@@ -235,7 +235,7 @@ def find_conditions(left: str, right: str, *, facts, timeout_ms: int, wall_secon
 
 
 def find_difference(left: str, right: str, *, timeout_ms: int) -> dict | None:
-    """``prove-sql-equivalent --explain-difference``: a verified predicate P ("the same except when P"), or ``None``."""
+    """``python -m kumosql prove-sql-equivalent --explain-difference``: a verified predicate P ("the same except when P"), or ``None``."""
 
     from kumo_sql_prover.difference_surface import except_when
 
@@ -731,7 +731,7 @@ def _conditions(answer: Answer, conditional: dict, verdict: str, project: Projec
 
 
 def _verifier(answer: Answer, sql: str) -> None:
-    """The bag-comparison query of ``prove-sql-equivalent --verifier-sql``, as a one-item list.
+    """The bag-comparison query of ``python -m kumosql prove-sql-equivalent --verifier-sql``, as a one-item list.
 
     It is the first thing the size bound cuts, and the bound then says which ``max_bytes`` shows everything; a query too
     long for any answer is not shown, and the answer says how to write it to a file."""
