@@ -90,10 +90,29 @@ def isolated_state(request, _homes, monkeypatch):
     monkeypatch.setenv("KUMOSQL_HOME", str(parent / "kumosql-home"))
 
 
+#: The threads ``kumosql.live_graph`` starts in the background for a loaded project.
+BACKGROUND_THREADS = ("kumosql-analysis", "kumosql-graph-refresh")
+
+
+def _settle_background_work(seconds: float = 30.0) -> None:
+    """Wait for the background analysis and graph refresh a test's project load started.
+
+    Each holds an ``activity`` marker and adds stage timings while it runs, so one left running showed up in the
+    next test on the same worker: ``server_status()["busy"]`` listed "Analyzing repeated work" first in a test
+    that started only its own activity. No test blocks these threads; the timeout only keeps a hang visible."""
+
+    import threading
+
+    for thread in threading.enumerate():
+        if thread.name in BACKGROUND_THREADS:
+            thread.join(seconds)
+
+
 @pytest.fixture(autouse=True)
 def no_project_loaded(monkeypatch):
     """The loaded project is process-wide state; a test that loads one must not leak it into the next test
-    on the same worker (the empty-state UI tests failed under pytest-xdist because of that)."""
+    on the same worker (the empty-state UI tests failed under pytest-xdist because of that), nor the background
+    work its load started."""
 
     import sys
 
@@ -107,6 +126,8 @@ def no_project_loaded(monkeypatch):
         # So is the analysis behind the graph: a later test loading the same files was shown the earlier test's copy
         # ("graph payload from the saved copy") instead of building its own, depending on which tests ran before it.
         monkeypatch.setattr(module, "_GRAPH_SAVED", type(module._GRAPH_SAVED)())
+    yield
+    _settle_background_work()  # before monkeypatch restores the module state the threads read
 
 
 @pytest.fixture(autouse=True)
