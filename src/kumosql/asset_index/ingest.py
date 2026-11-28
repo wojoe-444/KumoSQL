@@ -1063,20 +1063,10 @@ def rescan_references(index: AssetIndex) -> dict:
     book = NameBook(targets)
     totals = {"files": 0, "references": 0}
     for source in index.sources():
-        if source["kind"] not in ("dataform", "dbt", "sql_jobs", "docs"):
+        searched = source_roots(source)
+        if searched is None:
             continue
-        if source["location"].startswith(("memory:", "coverage:")):
-            roots_given = [Path(p) for p in source["options"].get("scan", [])]
-            if not roots_given:
-                continue
-        location = Path(source["location"])
-        roots = [location if location.is_dir() else location.parent if source["kind"] != "docs" else location]
-        if source["location"].startswith("memory:"):
-            roots = []
-        if source["kind"] == "dataform" and location.is_file():
-            roots = []  # a compiled graph: no source folder to scan unless --scan names one
-        roots += [Path(p) for p in source["options"].get("scan", [])]
-        roots = [root for root in roots if str(root)]
+        roots, main = searched
         index.db.execute("DELETE FROM gaps WHERE source = ? AND what = 'references'", (source["id"],))
         missing = [root for root in roots if not root.exists()]
         if missing:
@@ -1085,7 +1075,6 @@ def rescan_references(index: AssetIndex) -> dict:
         index.db.execute("DELETE FROM files WHERE source = ?", (source["id"],))
         index.db.execute("DELETE FROM refs WHERE source = ? AND kind != 'workbook_relation'", (source["id"],))
         budget = [200_000_000]
-        main = location if location.is_dir() and roots and roots[0] == location else None  # paths are relative to it; others absolute
         for root in roots:
             prefix = "" if root == main else _prefix_for(root, main)
             walk = walk_and_scan(root, book, label_prefix=prefix, budget=budget)
@@ -1107,6 +1096,26 @@ def rescan_references(index: AssetIndex) -> dict:
                 index.add_gap(source["id"], "source", "references", "the folder has more files or bytes than one scan reads; later files were not scanned")
     index.commit()
     return totals
+
+
+def source_roots(source: Mapping) -> tuple[list[Path], Path | None] | None:
+    """The folders (or files) :func:`rescan_references` searches for one recorded source, and the folder its reference
+    paths are relative to (``None``: they are absolute); ``None`` for a source with no text files to search."""
+
+    if source["kind"] not in ("dataform", "dbt", "sql_jobs", "docs"):
+        return None
+    scan = [Path(p) for p in source["options"].get("scan", [])]
+    if source["location"].startswith(("memory:", "coverage:")) and not scan:
+        return None
+    location = Path(source["location"])
+    roots = [location if location.is_dir() else location.parent if source["kind"] != "docs" else location]
+    if source["location"].startswith("memory:"):
+        roots = []
+    if source["kind"] == "dataform" and location.is_file():
+        roots = []  # a compiled graph: no source folder to scan unless --scan names one
+    roots = [root for root in roots + scan if str(root)]
+    main = location if location.is_dir() and roots and roots[0] == location else None  # paths are relative to it; others absolute
+    return roots, main
 
 
 def _prefix_for(root: Path, main: Path | None) -> str:
@@ -1322,5 +1331,5 @@ def _relative_to(path: Path, base: Path) -> str | None:
 __all__ = [
     "IngestError", "JobDefinition", "codeowners_match", "git_last_changed", "ingest_boundary", "ingest_dataform", "ingest_dbt",
     "ingest_docs", "ingest_job_definitions", "ingest_jobs", "ingest_pipeline", "ingest_sql_jobs", "ingest_workbooks", "read_codeowners",
-    "read_job_folder", "rebuild_observed_edges", "refresh", "rescan_references", "source_id",
+    "read_job_folder", "rebuild_observed_edges", "refresh", "rescan_references", "source_id", "source_roots",
 ]

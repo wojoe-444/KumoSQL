@@ -10,7 +10,8 @@ Questions (:mod:`.answers`), each about 2 KB and each listing what it could not 
 ``readers(table, since)`` with project and principal, ``freshness(table)``, ``owner(table)``, ``where_defined(column)``
 and ``references(name)``. The command line is ``python -m kumosql assets``; the agent-facing server
 (``python -m kumosql mcp --asset-index FILE``) serves the same answers read-only, with people's identities redacted
-by default (:mod:`.principals`). The reference records (:mod:`.references`) carry exact offsets for a later rename.
+by default (:mod:`.principals`). The reference records (:mod:`.references`) carry exact offsets for a rename, which
+:mod:`.rename` (``python -m kumosql rename-asset OLD NEW --plan|--apply|--check``) plans, applies and checks.
 
 >>> from kumosql.asset_index import AssetIndex, Asker, ingest      # doctest: +SKIP
 >>> index = AssetIndex.open("assets.sqlite")                       # doctest: +SKIP

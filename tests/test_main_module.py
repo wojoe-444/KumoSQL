@@ -76,7 +76,7 @@ def test_top_level_usage_says_which_commands_can_write():
 
     text = usage()
     assert "--help only prints text" in text
-    assert "reduce-project" in text and "--write is the only option that edits a project folder" in text
+    assert "reduce-project" in text and "--write and rename-asset --apply are the only options that edit a project folder" in text
 
 
 def test_commands_that_can_edit_or_write_files_say_so_in_their_help():
@@ -91,3 +91,4 @@ def test_commands_that_can_edit_or_write_files_say_so_in_their_help():
     assert "READ-ONLY" in help_of("refactor") and "never edits the project folder" in help_of("refactor")
     assert "READ-ONLY" in help_of("minimize-tables")
     assert "never edits the project folder" in help_of("shared-model")
+    assert "PREVIEW BY DEFAULT" in help_of("rename-asset") and "Only --apply edits the project folder" in help_of("rename-asset")

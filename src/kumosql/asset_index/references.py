@@ -24,7 +24,8 @@ Each record is exact enough for a rename to act on without searching again:
     ``config_name``               ``name: "orders"`` or ``alias="orders"`` in a SQLX config or a dbt ``config()``
     ``yaml_name``                 ``name: orders`` / ``identifier:`` / ``alias:`` in a YAML file (dbt schema files)
     ``yaml_key``                  ``orders:`` as a key of a YAML mapping (dbt ``models:`` config)
-    ``markdown_link``             the name as a link's text or as the file a link points to
+    ``markdown_link``             the name as a link's text, and as the file a link points to (both are
+                                  recorded for ``[orders](orders.md)``)
     ``markdown_heading``          a heading that is the name (docs pages name tables this way)
     ``markdown_code``             the bare name in inline code (`` `orders` ``)
     ``file_name``                 a file named after the table (``definitions/orders.sqlx``); ``offset`` and
@@ -81,7 +82,7 @@ _QUALIFIED = re.compile(rf"(?<![\w`.\-$])({_SEGMENT}(?:[.:]{_SEGMENT}){{0,2}})(?
 _REF = re.compile(r"""(?<![\w.$])(?P<fn>ref|resolve)\(\s*(?P<q1>["'`])(?P<a>[^"'`\n]+)(?P=q1)(?:\s*,\s*(?P<q2>["'`])(?P<b>[^"'`\n]+)(?P=q2))?\s*\)""")
 _SOURCE = re.compile(r"""(?<![\w.$])source\(\s*(?P<q1>["'])(?P<a>[^"'\n]+)(?P=q1)\s*,\s*(?P<q2>["'])(?P<b>[^"'\n]+)(?P=q2)\s*\)""")
 _CONFIG_NAME = re.compile(r"""(?<![\w$.])(?P<key>name|alias)\s*[:=]\s*(?P<q>["'])(?P<v>[^"'\n]+)(?P=q)""")
-_YAML_LINE = re.compile(r"""^(?P<indent>[ \t]*(?:-[ \t]+)?)(?P<key>[\w\-]+|"[^"\n]+"|'[^'\n]+')[ \t]*:(?:[ \t]+(?P<value>[^#\n]*?))?[ \t]*(?:#.*)?$""", re.M)
+_YAML_LINE = re.compile(r"""^(?P<indent>[ \t]*(?:-[ \t]+)?)(?P<key>[\w\-]+|"[^"\n]+"|'[^'\n]+')[ \t]*:(?:[ \t]+(?P<value>[^#\r\n]*?))?[ \t]*(?:#[^\r\n]*)?\r?$""", re.M)  # CR LF files too
 _MD_LINK = re.compile(r"(?<!!)\[(?P<text>[^\]\n]{1,200})\]\((?P<target>[^)\s]{1,400})(?:\s+\"[^\"\n]*\")?\)")
 _MD_HEADING = re.compile(r"^(?P<marks>#{1,6})[ \t]+(?P<text>.+?)[ \t]*#*[ \t]*$", re.M)
 _MD_CODE = re.compile(r"(?<!`)`(?P<code>[^`\n]{1,200})`(?!`)")
@@ -247,7 +248,7 @@ def scan_text(text: str, book: NameBook, *, path: str, kind_of_file: str | None 
             label_start = match.start("text") + match.group("text").find(label) if label else match.start("text")
             if label and (assets := _named(book, label)):
                 add(assets, label_start, label_start + len(label), _parts_of(label, label_start), "markdown_link", _form(label))
-                continue
+            # the file a link points to as well, even when its text names the table: a rename must change both
             target = match.group("target").split("#", 1)[0]
             stem = PurePosixPath(target).stem if target and not re.match(r"^[a-z]+:", target) else ""
             if stem and (assets := set(book.bare.get(stem.casefold(), ()))):

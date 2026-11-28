@@ -74,6 +74,7 @@ kumosql-notebook = "kumosql.notebook_text:main"
 kumosql-key-check = "kumosql.reconcile_cli:key_check_main"
 kumosql-assets = "kumosql.asset_index.cli:main"
 kumosql-check-malloy = "kumosql.malloy_check:main"
+kumosql-rename-asset = "kumosql.asset_index.rename:main"
 
 [build-system]
 requires = ["setuptools>=68"]

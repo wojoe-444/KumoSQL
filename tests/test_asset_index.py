@@ -357,6 +357,17 @@ def test_scanner_reads_every_reference_form():
     assert generated[0].generated
 
 
+def test_yaml_keys_are_found_in_crlf_files_and_links_record_their_text_and_target():
+    book = NameBook([Target("p.ds.orders", ("p", "ds", "orders"), frozenset({"orders"}))])
+    for newline in ("\n", "\r\n"):  # files saved on Windows end their lines with CR LF
+        yaml_text = newline.join(["models:", "  shop:", "    orders:", "      +materialized: table", "  - name: orders  # the model", ""])
+        found = scan_text(yaml_text, book, path="dbt_project.yml")
+        assert [(r.kind, r.text) for r in found] == [("yaml_key", "orders"), ("yaml_name", "orders")], newline
+    md = "[orders](definitions/orders.sqlx) and [orders](https://example.com/orders)\n"
+    found = scan_text(md, book, path="README.md")
+    assert [(r.kind, r.col) for r in found] == [("markdown_link", 2), ("markdown_link", 22), ("markdown_link", 40)]  # a URL's path is not a file
+
+
 def test_columns_tags_and_python_keywords_named_like_a_table_are_not_references():
     book = NameBook([Target("p.ds.orders", ("p", "ds", "orders"))])
     yaml_text = "\n".join(["models:", "  - name: customers", "    columns:", "      - name: orders", "        tests: [not_null]",
