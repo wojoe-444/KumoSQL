@@ -241,6 +241,7 @@ def load_all() -> list[Equivalence]:
 
 
 def _save(name: str, items: list[Equivalence]) -> None:
+    state.require_writes("the saved equivalences")  # an ad-hoc script cannot rewrite the user's real declarations
     path = _file(name)
     handle, temp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
     try:
@@ -369,6 +370,24 @@ def remove(right: object, left: object = None, status: object = "equal") -> bool
                 _save(file, kept)
                 removed = True
     return removed
+
+
+def remove_entry(entry: object) -> bool:
+    """Remove the one saved entry ``entry`` is (its ``to_json``, as ``load_all`` lists it), and nothing else.
+
+    ``remove`` takes every entry of a status for a table; this takes exactly one, so a row's Remove button in Settings
+    cannot take another entry of the same pair with it. ``False`` when no saved entry is exactly ``entry`` (it was
+    removed or changed meanwhile). An entry that is not valid raises ``ValueError``, as ``add`` does.
+    """
+
+    wanted = parse(entry)
+    with _LOCK:
+        file, items = (EQUAL_FILE, load()) if wanted.status == "equal" else (CROSSWALK_FILE, _records())
+        kept = [item for item in items if item != wanted]
+        if len(kept) == len(items):
+            return False
+        _save(file, kept)
+    return True
 
 
 def names_table(query: str, name: str | None) -> bool:

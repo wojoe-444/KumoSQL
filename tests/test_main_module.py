@@ -64,7 +64,10 @@ def test_help_of_every_command_only_prints(tmp_path, monkeypatch, capsys):
         except SystemExit as stop:
             code = stop.code
         assert code in (0, None), name
-        assert "usage" in capsys.readouterr().out.lower(), name
+        out = capsys.readouterr().out
+        assert "usage" in out.lower(), name
+        # a redirected Windows console (cp1252) cannot print an arrow or a dash, and --help then crashed (#939, #955)
+        assert out.isascii(), (name, sorted({c for c in out if not c.isascii()}))
     assert list(cwd.iterdir()) == [] and list(home.iterdir()) == []
 
 

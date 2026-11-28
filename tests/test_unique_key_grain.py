@@ -11,7 +11,7 @@ import json
 
 from kumosql import load_compiled_graph, load_sqlx_project, profile_pipeline
 from kumosql.pipeline import Pipeline
-from kumosql.pipeline_loading import _config_assertions, _generated_unique_key, declared_unique_keys
+from kumosql.pipeline_loading import _config_assertions, _generated_non_null, _generated_unique_key, declared_unique_keys
 from kumosql.pipeline_types import Model, Target
 from kumosql.table_profile import _grain_context, profile_query
 from kumosql.trace_memo import definition_digest
@@ -212,6 +212,22 @@ def _generated(table, columns, index=0):
     }
 
 
+def _row_conditions(table, conditions):
+    """The assertion entry Dataform 3.0.71 compiles from ``assertions: { nonNull: [...], rowConditions: [...] }`` on
+    ``ds.<table>``: one branch per condition (row conditions first, then ``<column> IS NOT NULL`` per nonNull column)."""
+
+    branches = [f"SELECT\n  '{c.replace(chr(39), chr(92) + chr(39))}' AS failing_row_condition,\n  *\nFROM `p.ds.{table}`\n"
+                f"WHERE NOT ({c})" for c in conditions]
+    return {
+        "query": "\n" + "\nUNION ALL\n".join(branches) + "\n",
+        "fileName": f"definitions/{table}.sqlx",
+        "target": _target("ds_assert", f"ds_{table}_assertions_rowConditions"),
+        "dependencyTargets": [_target("ds", table)],
+        "canonicalTarget": _target("ds_assert", f"ds_{table}_assertions_rowConditions"),
+        "parentAction": _target("ds", table),
+    }
+
+
 def _table(name, query, **extra):
     return {"type": "table", "target": _target("ds", name), "query": query, "fileName": f"definitions/{name}.sqlx",
             "dependencyTargets": [_target("raw", "events")], **extra}
@@ -285,6 +301,63 @@ def test_only_the_exact_generated_check_of_the_parent_is_a_key():
         "not sql at all (((",
     ):
         assert _generated_unique_key(parent, changed) is None, changed
+
+
+#: what ``dataform compile --json`` (3.0.71) printed for ``config { type: "table", assertions: { nonNull: ["id", "day"] } }``
+#: on ``ds.t_nonnull``, character for character
+COMPILED_NON_NULL = ("\nSELECT\n  'id IS NOT NULL' AS failing_row_condition,\n  *\nFROM `p.ds.t_nonnull`\nWHERE NOT (id IS NOT NULL)\n"
+                     "UNION ALL\nSELECT\n  'day IS NOT NULL' AS failing_row_condition,\n  *\nFROM `p.ds.t_nonnull`\n"
+                     "WHERE NOT (day IS NOT NULL)\n")
+
+
+def test_a_compiled_graph_reads_the_non_null_columns_dataform_generates():
+    assert _row_conditions("t_nonnull", ["id IS NOT NULL", "day IS NOT NULL"])["query"] == COMPILED_NON_NULL
+    graph = {
+        "tables": [
+            _table("t", "SELECT id, day, n FROM `p.raw.events`"),
+            _table("mixed", "SELECT id, day FROM `p.raw.events`"),
+            _table("rows_only", "SELECT id, day FROM `p.raw.events`"),
+            _table("both", "SELECT id, day FROM `p.raw.events`", assertions={"nonNull": ["day"]}),  # a hand-written block too
+        ],
+        "assertions": [
+            _generated("t", ["id"]), _row_conditions("t", ["id IS NOT NULL", "day IS NOT NULL"]),
+            # rowConditions come first; a row condition written `x IS NOT NULL` is the same check
+            _row_conditions("mixed", ["day > '2020-01-01'", "`n` IS NOT NULL", "id IS NOT NULL"]),
+            _row_conditions("rows_only", ["day > '2020-01-01'"]),
+            _row_conditions("both", ["id IS NOT NULL"]),
+        ],
+        "declarations": [{"target": _target("raw", "events")}],
+    }
+    pl = load_compiled_graph(graph)
+    assert pl.models["p.ds.t"].non_null == ("id", "day") and pl.models["p.ds.t"].unique_keys == (("id",),)
+    assert pl.models["p.ds.mixed"].non_null == ("n", "id")
+    assert pl.models["p.ds.rows_only"].non_null == ()
+    assert pl.models["p.ds.both"].non_null == ("day", "id")
+    assert pl.models["p.ds_assert.ds_t_assertions_rowConditions"].non_null == ()  # the assertion itself states nothing
+    assert not pl.diagnostics
+
+
+def test_only_the_exact_generated_row_condition_check_of_the_parent_is_read():
+    parent = Target("p", "ds", "t")
+    generated = _row_conditions("t", ["id IS NOT NULL", "day IS NOT NULL"])["query"]
+    assert _generated_non_null(parent, generated) == ("p.ds.t", ("id", "day"))
+    assert _generated_non_null(Target("p", "ds", "other"), generated) is None
+    for changed in (
+        generated.replace("UNION ALL", "UNION DISTINCT"),
+        generated.replace("'id IS NOT NULL'", "'day IS NOT NULL'"),  # the label names another check
+        generated.replace("NOT (id IS NOT NULL)", "(id IS NOT NULL)"),
+        generated.replace("FROM `p.ds.t`\nWHERE NOT (id", "FROM `p.ds.u`\nWHERE NOT (id"),  # one branch on another table
+        generated.replace("*\nFROM `p.ds.t`\nWHERE NOT (id", "*\nFROM `p.ds.t` JOIN `p.ds.u` USING (id)\nWHERE NOT (id"),
+        generated.replace("failing_row_condition,\n  *\nFROM `p.ds.t`\nWHERE NOT (id", "failing_row_condition\nFROM `p.ds.t`\nWHERE NOT (id"),
+        generated.rstrip() + "\nLIMIT 1",
+        "SELECT * FROM `p.ds.t` WHERE id IS NULL",
+        "not sql at all (((",
+    ):
+        assert _generated_non_null(parent, changed) is None, changed
+    assert _generated_non_null(parent, _row_conditions("t", ["day > 0"])["query"]) == ("p.ds.t", ())
+    # a qualified column is a row condition like any other, not a nonNull column; the other branches still count
+    qualified = _row_conditions("t", ["t.id IS NOT NULL", "day IS NOT NULL"])["query"]
+    assert _generated_non_null(parent, qualified) == ("p.ds.t", ("day",))
 
 
 # ------------------------------------------------------------------ the readers and the caches

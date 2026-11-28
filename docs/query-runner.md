@@ -11,6 +11,7 @@ What it does about each trap:
 | Progress banners mix with the results | stdout carries exactly one line, a JSON summary, and nothing prints progress |
 | PowerShell turns stderr into errors | The outcome is in the exit code and the stdout summary. stderr is empty on success and has one short line on failure, which you can drop (`2>$null`) without losing anything |
 | Two calls per query | Pipe the SQL in: one call runs it and writes the result to a file |
+| Windows PowerShell 5.1 turns non-ASCII text piped to a program into `?` | SQL on stdin is checked for signs of that, and of other garbling, and the summary's first `warnings` entry says what to do ([below](#sql-garbled-on-the-way-to-stdin)) |
 
 ## Example
 
@@ -71,6 +72,16 @@ Every run prints the same keys in the same order, on success and on failure. The
 | `checked`, `not_checked`, `warnings` | the checks that ran (`read_only`, `static`, `schema_snapshot`, `dry_run` or `duckdb_bind`), what could not be checked and why, and findings that did not stop the run. At most 5 entries each, then a count |
 
 On failure stderr also gets one line, such as `q: sql error (exit 2): Unrecognized name: nope at [1:8]`.
+
+### SQL garbled on the way to stdin
+
+Text that a shell garbled cannot be repaired, so for SQL read from stdin (`-`), `q run` looks for the signs. Each sign becomes a `warnings` entry starting `stdin:`, listed first so a cut summary keeps it. The query still runs: each sign could also be meant.
+
+- **A `?` next to a letter inside quotes or a comment, piped by Windows PowerShell 5.1.** That shell encodes text piped to a program with `$OutputEncoding`, ASCII by default, so `'café'` arrives as `'caf?'` and `'München'` as `'M?nchen'`. The warning names the spot and the fix: pass the SQL in a file, or first run `$OutputEncoding = [System.Text.UTF8Encoding]::new($false)`. It is given only when the SQL is all ASCII and the program that started `q run` is `powershell.exe` (Python launchers in between are skipped). cmd, Git Bash and PowerShell 7 pipe the bytes as they are, so they never get it, and a `?` outside quotes is a query parameter and never counts. Under Windows PowerShell 5.1, an ASCII `'what?'` is warned about too, since it cannot be told from a garbled word.
+- **Mojibake**, a run such as `Ã©` that is exactly the UTF-8 bytes of another text read as Windows-1252. `Get-Content` in Windows PowerShell 5.1 reads a UTF-8 file without a byte-order mark that way. The warning shows what the run would have been (`'é'`).
+- **U+FFFD replacement characters**, which a program before this one left where it could not decode the text.
+
+Valid UTF-8 SQL with its own non-ASCII text (`'café'`, `'東京'`, `'¿Qué?'`) gets none of these. Stdin that is not valid UTF-8 or UTF-16 at all (a console code page such as cp437) stops with the usage exit code, and the message names the `$OutputEncoding` fix. A file is never checked this way: what it holds is what was saved.
 
 ## Exit codes
 
@@ -153,7 +164,7 @@ Credentials are found the way every KumoSQL BigQuery feature finds them: `BQ_ACC
 
 - **Not run against a real BigQuery project.** The BigQuery path is tested with a fake REST transport that returns the documented response and error shapes ([`tests/test_query_runner.py`](../tests/test_query_runner.py)). The DuckDB path, the shells and the file handling are tested with real execution.
 - **Shells.** One command in cmd and Windows PowerShell 5.1 (and in bash and sh elsewhere) is checked to print the same summary as a direct run (a `slow` test, run by `pytest -m slow tests/test_query_runner.py` and the periodic full run). It was also run by hand in Git Bash on Windows. PowerShell 7 was not tested.
-- **Windows PowerShell 5.1 and non-ASCII SQL.** PowerShell encodes text piped to a program with `$OutputEncoding`. When that is ASCII (the 5.1 default, unless a profile changes it), `'café'` arrives as `'caf?'`, and no program can undo that. Pass a file, or first run `$OutputEncoding = [System.Text.UTF8Encoding]::new($false)`. A file written by `Out-File` (UTF-16 with a byte-order mark) is read correctly.
+- **Windows PowerShell 5.1 and non-ASCII SQL.** PowerShell encodes text piped to a program with `$OutputEncoding`. When that is ASCII (the 5.1 default, unless a profile changes it), `'café'` arrives as `'caf?'`, and no program can undo that. Pass a file, or first run `$OutputEncoding = [System.Text.UTF8Encoding]::new($false)`. `q run` [warns](#sql-garbled-on-the-way-to-stdin) when it sees the signs, but it is a guess: a `?` that was really typed reads the same, and a non-ASCII character outside quotes and comments is not looked for. `tests/test_query_runner.py` pipes `'café'` through a real `powershell.exe` (a `slow` test) to check that the warning appears and that the documented fix removes it. A file written by `Out-File` (UTF-16 with a byte-order mark) is read correctly.
 - **Error classes come from BigQuery's HTTP status and error reason**, following its [error table](https://docs.cloud.google.com/bigquery/docs/errors). A failure to refresh credentials that is really a network outage is reported as auth (exit 3), because the credential library does not say which it was.
 - **The static checks only report what is certain**, and only the two rules BigQuery rejects stop the run. A query they pass can still fail in BigQuery; the dry run is the check that counts.
 - **Statistics with `--summarize` describe the rows in the file.** With a truncated result they describe the first `--max-rows` rows, and `not_checked` says so.

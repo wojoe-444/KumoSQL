@@ -5,10 +5,21 @@ chose in Settings (recorded by a tiny pointer file in the platform's per-user
 location), else that per-user location (or ``$KUMOSQL_HOME`` when set). UI
 preferences, saved scopes and formatting preferences survive restarts and are
 shared by every entry point.
+
+Every process reads it; only KumoSQL's own commands and the UI change it in the
+user's real location (:func:`writes_allowed`). A script or notebook that imports
+kumosql can read the settings but must opt in (:func:`allow_writes`, or
+``KUMOSQL_ALLOW_STATE_WRITES=1``) to change them, or point ``KUMOSQL_HOME`` at a
+folder of its own: an agent's experiment once overwrote, then deleted, a user's
+``bigquery`` section. A write changes one section and keeps every other one, and
+refuses to run when the file is there but cannot be read, rather than keep only
+the section it writes.
 """
 
 from __future__ import annotations
 
+import datetime
+import functools
 import json
 import os
 import shutil
@@ -16,6 +27,7 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
+import time
 from contextlib import contextmanager
 
 from .resilience import read_bytes_shared, replace_file
@@ -171,7 +183,119 @@ def load_state() -> dict:
     return data if isinstance(data, dict) else {}
 
 
+#: set to 1 to let a script or notebook change the saved settings in the user's real data folder
+ALLOW_WRITES_ENV = "KUMOSQL_ALLOW_STATE_WRITES"
+_WRITES_ALLOWED = False
+#: how long a write waits for a state file another program holds open before it refuses (a scanner lets go in milliseconds)
+_READ_RETRY_SECONDS = 2.0
+
+
+class StateWriteRefused(PermissionError):
+    """A process that is not a KumoSQL command or the UI tried to change the user's real saved settings."""
+
+
+def allow_writes(allowed: bool = True) -> None:
+    """Let this process change the saved settings in the user's real data folder (see :func:`writes_allowed`).
+
+    The UI calls it when it starts. A script or notebook calls it to save a scope, a tag rule or a setting on purpose."""
+
+    global _WRITES_ALLOWED
+    _WRITES_ALLOWED = bool(allowed)
+
+
+def writes_allowed() -> bool:
+    """Whether this process may change the saved state (``state.json`` and the saved equivalences).
+
+    Always where ``KUMOSQL_HOME`` names the data folder: the tests, or a scratch copy for an experiment. In the user's
+    real per-user location, only for a KumoSQL command (``python -m kumosql COMMAND``, a ``kumosql-*`` or other launcher
+    pip installed, ``python -m kumosql.ui``), the UI, or a process that opted in with :func:`allow_writes` or
+    ``KUMOSQL_ALLOW_STATE_WRITES=1``. An ad-hoc ``python -c`` or script that imports kumosql reads the real settings
+    but cannot overwrite them by accident."""
+
+    if os.environ.get("KUMOSQL_HOME") or _WRITES_ALLOWED:
+        return True
+    if os.environ.get(ALLOW_WRITES_ENV, "").strip().lower() in ("1", "true", "yes", "on"):
+        return True
+    return _launched_as_command()
+
+
+def _launched_as_command() -> bool:
+    """Whether ``sys.argv[0]`` is a KumoSQL entry point: ``python -m kumosql`` (which rewrites it to ``python -m kumosql
+    COMMAND``), a module run from the package (``python -m kumosql.ui``), or a console-script launcher of a command."""
+
+    argv0 = str(sys.argv[0]) if sys.argv else ""
+    if not argv0 or argv0 in ("-c", "-m", "-"):
+        return False
+    if argv0.startswith("python -m kumosql"):
+        return True
+    try:
+        if Path(argv0).resolve().is_relative_to(Path(__file__).resolve().parent):
+            return True
+    except (OSError, ValueError):
+        pass
+    name = Path(argv0).name.lower()
+    for suffix in (".exe", "-script.pyw", "-script.py", ".pyw", ".py"):
+        if name.endswith(suffix):
+            name = name[: -len(suffix)]
+            break
+    return name in _command_names()
+
+
+@functools.lru_cache(maxsize=1)
+def _command_names() -> frozenset[str]:
+    try:
+        from .__main__ import _declared_commands
+
+        return frozenset(name.lower() for name in _declared_commands())
+    except Exception:  # noqa: BLE001 - no command list: only the other entry points count
+        return frozenset()
+
+
+def require_writes(what: str = "the saved settings") -> None:
+    """Raise :class:`StateWriteRefused` unless :func:`writes_allowed`; ``what`` names what was about to change."""
+
+    if writes_allowed():
+        return
+    raise StateWriteRefused(
+        f"not changing {what} in {data_dir()}: this process is not a KumoSQL command or the UI. For an experiment, set "
+        f"KUMOSQL_HOME to a folder of its own; to change your real settings from a script, call "
+        f"kumosql.state.allow_writes() first or set {ALLOW_WRITES_ENV}=1")
+
+
+def _load_for_update() -> dict:
+    """The saved state a write starts from, read so that the write never drops a section it could not read.
+
+    A missing file is empty state. A file that is there but cannot be read now (another program holds it) is tried
+    again for a moment, then the write fails with that ``OSError``: writing anyway would keep only the section being
+    set. A file that is not a JSON object is copied beside it (``state.json.unreadable-<time>``) before it is
+    replaced, so what it held can still be recovered by hand."""
+
+    path = state_path()
+    deadline = time.monotonic() + _READ_RETRY_SECONDS
+    while True:
+        try:
+            raw = read_bytes_shared(path)
+            break
+        except FileNotFoundError:
+            return {}
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        data = None
+    if isinstance(data, dict):
+        return data
+    if raw.strip():
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        path.with_name(f"{STATE_FILENAME}.unreadable-{stamp}").write_bytes(raw)
+    return {}
+
+
 def _write(state: dict) -> None:
+    require_writes()
     path = state_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     handle, temp_name = tempfile.mkstemp(dir=path.parent, prefix=".state-", suffix=".tmp")
@@ -217,9 +341,14 @@ def get_section(name: str, default=None):
 
 
 def set_section(name: str, value) -> None:
-    """Replace one top-level section, leaving the others untouched."""
+    """Replace one top-level section, leaving the others untouched.
 
+    Refused (:class:`StateWriteRefused`) in the user's real data folder for a process that is not a KumoSQL command or
+    the UI (:func:`writes_allowed`), and (``OSError``) when the file is there but cannot be read, so that no other
+    section is ever lost."""
+
+    require_writes()
     with _LOCK, _file_lock():
-        state = load_state()
+        state = _load_for_update()
         state[name] = value
         _write(state)

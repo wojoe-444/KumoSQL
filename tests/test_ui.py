@@ -422,6 +422,49 @@ def test_api_saves_lists_and_removes(ui_server):
     assert call("/api/equivalences")["equivalences"] == []
 
 
+def test_api_lists_crosswalk_records_apart_and_removes_exactly_one_entry(ui_server):
+    """Settings shows the differs and missing records beside the equal declarations; Remove takes only its own row."""
+
+    from kumosql import equivalences
+
+    def call(path, payload=None):
+        data = None if payload is None else json.dumps(payload).encode()
+        request = Request(ui_server + path, data=data, method="GET" if payload is None else "POST",
+                          headers={"Content-Type": "application/json"})
+        with urlopen(request) as response:
+            return json.load(response)
+
+    equivalences.add({"left": "old.orders", "right": "mart.orders", "columns": [["amt", "amount"]]})
+    equivalences.add({"left": "old.orders", "right": "mart.orders", "columns": [["ts", "ts_est"]], "status": "differs",
+                      "explanation": "timezone_utc_vs_est", "evidence": "SELECT 1", "verified_at": "2026-11-20"})
+    equivalences.add({"left": "old.orders", "right": "mart.orders", "columns": [["note", "note_text"]], "status": "differs"})
+    equivalences.add({"left": "old.orders", "right": "mart.orders", "columns": [["legacy", None]], "status": "missing"})
+    equivalences.add({"left": "old.weekly", "right": None, "status": "missing", "explanation": "retired"})
+    listed = call("/api/equivalences")
+    assert [(e["status"], e["label"]) for e in listed["equivalences"]] == [("equal", "old.orders ≡ mart.orders (amt = amount)")]
+    records = listed["crosswalk"]
+    assert [e["status"] for e in records] == ["differs", "differs", "missing", "missing"]
+    assert records[0]["label"] == "old.orders differs from mart.orders (ts vs ts_est) [timezone_utc_vs_est]"
+    assert (records[0]["evidence"], records[0]["verified_at"]) == ("SELECT 1", "2026-11-20")
+    assert records[3]["label"] == "old.weekly has no counterpart" and records[3]["right"] is None
+
+    # one row's Remove: the other differs entry of the same pair stays, and so does the equal declaration
+    assert call("/api/equivalences/remove", {"entry": records[0]}) == {"removed": True}
+    assert call("/api/equivalences/remove", {"entry": records[0]}) == {"removed": False}  # already gone
+    after = call("/api/equivalences")
+    assert [e["columns"] for e in after["crosswalk"]] == [[["note", "note_text"]], [["legacy", None]], []]
+    assert len(after["equivalences"]) == 1
+    assert call("/api/equivalences/remove", {"entry": after["crosswalk"][2]}) == {"removed": True}  # a table on its own
+    # the older form still removes only equal declarations unless a status is named
+    assert call("/api/equivalences/remove", {"right": "mart.orders"}) == {"removed": True}
+    assert [e["status"] for e in call("/api/equivalences")["crosswalk"]] == ["differs", "missing"]
+    assert call("/api/equivalences/remove", {"right": "mart.orders", "left": "old.orders", "status": "missing"}) == {"removed": True}
+    assert [e["status"] for e in call("/api/equivalences")["crosswalk"]] == ["differs"]
+    with pytest.raises(HTTPError) as error:
+        call("/api/equivalences/remove", {"entry": {"left": "a", "right": "a", "columns": [["x", "y"]]}})
+    assert error.value.code == 400
+
+
 def test_prove_queries_endpoint(ui_server):
     pytest.importorskip("z3")
 

@@ -28,7 +28,7 @@ An entry that contradicts a saved one is refused, and the message names the entr
 
 `python -m kumosql equivalence list` prints every entry as JSON. `--status S` keeps one status. `--table T` and `--column C` print only the entries naming them, through `lookup` below. `python -m kumosql equivalence remove RIGHT` removes every entry for `RIGHT`; `--left` and `--status` narrow it. For a table recorded as having no counterpart, give that table.
 
-**Settings → Solver → Equivalent columns** in the [browser UI](ui.md) shows and saves `equal` declarations only, and its **Remove** button removes only those. `differs` and `missing` entries are available from the command line and from Python for now.
+In the [browser UI](ui.md), **Settings → Solver → Equivalent columns** shows and saves `equal` declarations. **Crosswalk records**, right below it, lists the `differs` and `missing` entries apart, since proofs never use them. Each row shows its status and label, a `missing` entry's explanation, the `verified_at` date, and the evidence (folded). New records are added from the command line or Python. Every row's **Remove** button removes exactly that one entry, never another entry for the same pair of tables. `GET /api/equivalences` returns `{"equivalences": [equal entries], "crosswalk": [differs and missing entries]}`, each with its `label`. `POST /api/equivalences/remove` takes `{"entry": {...}}`, an entry exactly as listed (`kumosql.equivalences.remove_entry`), or the command line's `{"right", "left", "status"}`. Without a `status`, that form removes only `equal` entries, as before.
 
 ## Only `equal` reaches a proof
 
@@ -59,6 +59,14 @@ python -m kumosql reconcile --left my-proj.old.orders --right my-proj.mart.order
 ```
 
 `reconcile` compares the `equal` and `differs` pairs under their mapped names, reports each `differs` pair's `explanation` under `column_explanations`, and skips `missing` columns instead of reporting them as on one side only. `tests/test_crosswalk.py` reads such a file with `reconcile.load_crosswalk`.
+
+`--map saved` reads the same entries straight from the store, with no file in between:
+
+```
+python -m kumosql reconcile --left my-proj.old.orders --right my-proj.mart.orders --key order_id --map saved --rules rules.yml
+```
+
+It takes every entry, of every status, for the two tables, in either direction. An entry saved the other way round is reversed. Each entry used adds a note naming it. A table recorded as having no counterpart is named in a note too, and so is a `differs` entry without columns (the tables correspond but hold different rows). When a short name such as `orders_v1` matches saved entries for more than one pair of tables, the command stops and asks for full `project.dataset.table` names rather than guess. Reading a record this way changes nothing a proof assumes: proofs still read `equal` declarations only. `tests/test_reconcile.py` checks that `--map saved` gives the same mapping, skipped columns and explanations as the listed file.
 
 ## Suggest pairs
 
@@ -104,7 +112,7 @@ A table pair's `score` (0 to 1) is how much of both tables the matched pairs cov
  "review": ["columns matched on less than the same meaning are proposed as differs: check how their values differ"]}
 ```
 
-The second suggestion pairs `proj.old.o1` with `proj.mart.n1`. Its source declares no key, so the grain is unknown, and its `command_hint` ends in `--status differs`. With `assertions: { uniqueKey: ["id"] }` on the source's declaration, both grains are known and match, and the hint proposes `equal`.
+The second suggestion pairs `proj.old.o1` with `proj.mart.n1`. Its source declares no key, so the grain is unknown, and its `command_hint` ends in `--status differs`. With `assertions: { uniqueKey: ["id"] }` on the source's declaration, both grains are known and match, and the hint proposes `equal`. Dataform 3.0.71 rejects that config on a declaration, though. KumoSQL reads the key but reports the file as `invalid_config` ([Dataform repositories](dataform-repositories.md)), so in a project Dataform must compile, pass the source's grain to `profile_pipeline(..., declared_grain=...)` and the profiles to `suggest_equivalences(..., profiles=...)` instead.
 
 Two columns with the same meaning row by row can still hold different rows, so the hints are conservative:
 
@@ -120,8 +128,8 @@ Pairs that share no meaning, source column or expression shape are counted under
 
 - Suggestions come from lineage, not data. Use them to decide what to check, not as evidence. The score is a ranking heuristic, not a probability.
 - A meaning names the source columns a model reads, so declarations act on source tables. One between two models changes no meaning.
-- A table whose grain is unknown never gets an `equal` hint. This is the common case for a table that only passes source rows on, since a source's grain is known only when someone states it. The project can state it with `assertions: { uniqueKey: [...] }` on the source's declaration, which the profiles use. A grain given only to the [agent server](mcp-server.md) with `--assume-grain` is not used by this command, but `suggest_equivalences(..., profiles=...)` accepts profiles built with it.
+- A table whose grain is unknown never gets an `equal` hint. This is the common case for a table that only passes source rows on, since a source's grain is known only when someone states it. `assertions: { uniqueKey: [...] }` on the source's declaration states it, and the profiles use it, but Dataform 3.0.71 rejects that config and KumoSQL reports it as `invalid_config`. A grain given only to the [agent server](mcp-server.md) with `--assume-grain` is not used by this command, but `suggest_equivalences(..., profiles=...)` accepts profiles built with it, or with `profile_pipeline(..., declared_grain=...)`.
 - A column whose meaning is unknown (see the [agent server's limits](mcp-server.md#limits) for how often lineage stops) cannot be matched, so a pair of tables built on such columns may be missed.
 - An `explanation` is a name, saved without checking that a rule of that name exists: rules live in the files given to `reconcile --rules`, and given those, `reconcile` notes an explanation that names none of them.
-- `reconcile --map saved` still reads the `equal` declarations only. Use the listed file (above) to bring `differs` and `missing` entries into a reconciliation.
+- The Settings page lists and removes `differs` and `missing` entries but does not add them; use `equivalence add --status` for that.
 - Every table of one set is compared with every table of the other. On large sets, narrow them with datasets or folders.

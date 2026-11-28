@@ -337,6 +337,31 @@ def _config_problems(config: str, declared_type: str | None) -> list[str]:
     for key in dict.fromkeys(_CONFIG_KEY_RE.findall(_blank_strings(_top_level(config)))):
         if key not in allowed:
             problems.append(f"config key {key!r} is not accepted for type {declared_type or 'table'!r}")
+    if declared_type == "declaration":
+        try:
+            problems += _declaration_problems(config, top_level_keys=False)  # uniqueKey and uniqueKeys are flagged above
+        except Exception:  # noqa: BLE001 - a config check is a warning, never a reason not to load the file
+            pass
+    return problems
+
+
+def _declaration_problems(config: str, *, top_level_keys: bool = True) -> list[str]:
+    """What ``@dataform/core`` 3.0.71 rejects in a declaration's config although KumoSQL reads it as a key claim
+    (:func:`declared_unique_keys`): a ``uniqueKey`` or ``uniqueKeys`` member, and an ``assertions`` block with anything
+    in it, even ``{nonNull: []}``. ``assertions: {}`` passes, with or without a comment in it.
+
+    Both a SQLX ``config { type: "declaration", ... }`` and the object given to ``declare({...})`` are read. A value
+    that is computed (``assertions: shared``) is not known, so it is not reported; nor is a member written before a
+    spread, which the spread may replace. ``top_level_keys`` false leaves out the ``uniqueKey`` and ``uniqueKeys``
+    members, for a caller that already reports every key the type does not accept.
+    """
+
+    members = _object_members(_without_js_comments(config))
+    problems = [f"config key {key!r} is not accepted for type 'declaration'"
+                for key in ("uniqueKey", "uniqueKeys") if top_level_keys and key in members]
+    block = members.get("assertions", "")
+    if block.startswith("{") and block.endswith("}") and block[1:-1].strip():
+        problems.append("config key 'assertions' must be empty ({}) for type 'declaration'")
     return problems
 
 
@@ -865,6 +890,7 @@ def js_declared_targets(
     placeholders: Callable[[str], str | None] | None = None,
     unique_keys: dict | None = None,
     column_reads: dict | None = None,
+    invalid_config: dict | None = None,
 ) -> tuple[list[Target], list[Target], bool]:
     """Declarations and named actions found in one Dataform JavaScript file.
 
@@ -876,6 +902,8 @@ def js_declared_targets(
     A schema or database written as an includes module's member called with literals (``functions.baseSchema("ga4")``) is read as the
     placeholder ``placeholders`` gives for it (see :func:`_placeholder`), so such an action is listed, not unknown.
     ``unique_keys``, when given, receives each declared target's literal unique keys (see :func:`declared_unique_keys`).
+    ``invalid_config``, when given, receives ``{target: [problem, ...]}`` for each ``declare({...})`` whose config
+    Dataform rejects although the keys in it are read (see :func:`_declaration_problems`).
     ``column_reads``, when given, receives ``{target: (call kind, columns reading)}`` for each ``declare``, ``publish`` and ``operate``
     call that writes a ``columns`` block in its config or in a chained ``.columns()`` / ``.config()`` (see
     :func:`kumosql.column_docs.call_columns`); ``operate`` calls are read for that only and never listed as targets.
@@ -988,6 +1016,12 @@ def js_declared_targets(
                     if keys := declared_unique_keys(config):
                         unique_keys[target] = keys
                 except Exception:  # noqa: BLE001 - a key claim is optional evidence
+                    pass
+            if invalid_config is not None and kind == "declare" and config.startswith("{"):
+                try:
+                    if problems := _declaration_problems(config):
+                        invalid_config[target] = problems
+                except Exception:  # noqa: BLE001 - a config check is a warning, never a reason not to load
                     pass
     return declared, actions, complete
 
@@ -1670,9 +1704,15 @@ def load_sqlx_project(
             continue  # Dataform runs definitions/ and what it requires; other folders are not part of the project's actions
         declared_keys: dict[Target, tuple[tuple[str, ...], ...]] = {}
         file_columns: dict = {}
+        rejected: dict[Target, list[str]] = {}
         declared, actions, complete = js_declared_targets(
             text, Target(database, dataset, ""), modules=modules, path=relative_js, placeholders=placeholders,
-            unique_keys=declared_keys, column_reads=file_columns)
+            unique_keys=declared_keys, column_reads=file_columns, invalid_config=rejected)
+        for target, problems in rejected.items():
+            for problem in problems:
+                diagnostics.append(PipelineDiagnostic(
+                    relative_posix(path, root), "invalid_config",
+                    f"declare() of {target.name}: {problem}, so Dataform rejects the project"))
         for target, (call_kind, read) in file_columns.items():
             final_key = target.key if call_kind == "declare" else naming.apply(target).key
             js_columns.setdefault(final_key, []).append((relative_js, read))
@@ -1826,6 +1866,7 @@ def load_compiled_graph(
 
     models: dict[str, Model] = {}
     generated_keys: dict[str, list[tuple[str, ...]]] = {}  # parent table key -> keys its generated uniqueness assertions check
+    generated_non_null: dict[str, list[str]] = {}  # parent table key -> columns its generated row-condition assertion checks
     from .column_docs import ColumnBook
 
     book = ColumnBook()
@@ -1888,14 +1929,21 @@ def load_compiled_graph(
             if kind_key == "assertions" and isinstance(item.get("parentAction"), dict):
                 try:
                     found = _generated_unique_key(target_of(item["parentAction"]), sql)
+                    asserted_non_null = None if found is not None else _generated_non_null(target_of(item["parentAction"]), sql)
                 except (AttributeError, TypeError, ValueError):
-                    found = None
+                    found = asserted_non_null = None
                 if found is not None:
                     generated_keys.setdefault(found[0], []).append(found[1])
+                if asserted_non_null is not None and asserted_non_null[1]:
+                    generated_non_null.setdefault(asserted_non_null[0], []).extend(asserted_non_null[1])
     for parent, keys in generated_keys.items():
         model = models.get(parent)
         if model is not None and model.kind != "assertion":
             model.unique_keys = tuple(dict.fromkeys((*model.unique_keys, *keys)))
+    for parent, columns in generated_non_null.items():
+        model = models.get(parent)
+        if model is not None and model.kind != "assertion":
+            model.non_null = tuple(dict.fromkeys((*model.non_null, *columns)))
     sources: dict[str, Target] = {}
     source_keys: dict[str, tuple[tuple[str, ...], ...]] = {}
     for index, item in enumerate(list_of("declarations")):
@@ -1989,6 +2037,71 @@ def _generated_unique_key(parent: Target, sql: str) -> tuple[str, tuple[str, ...
         return None
     if [(s.name if isinstance(s, exp.Column) and not s.table else None) for s in selected] != columns:
         return None
+    return parent.key, tuple(dict.fromkeys(columns))
+
+
+def _generated_non_null(parent: Target, sql: str) -> tuple[str, tuple[str, ...]] | None:
+    """``(parent key, columns)`` when ``sql`` is the row-condition check Dataform generates for ``assertions: {nonNull}``.
+
+    ``dataform compile --json`` keeps no ``assertions`` block on a table: its ``nonNull`` columns and ``rowConditions``
+    become one assertion action with a ``parentAction`` (``<dataset>_<table>_assertions_rowConditions``) whose query is
+    one branch per condition, joined by ``UNION ALL`` (Dataform 3.0.71, row conditions first)::
+
+        SELECT 'id IS NOT NULL' AS failing_row_condition, * FROM `p.ds.t` WHERE NOT (id IS NOT NULL)
+        UNION ALL
+        SELECT 'day > 0' AS failing_row_condition, * FROM `p.ds.t` WHERE NOT (day > 0)
+
+    The columns are those of the branches whose condition is ``<column> IS NOT NULL`` (a row condition written that way
+    is the same check). Every branch must have exactly this shape, over the parent, with the label spelling its own
+    condition; anything else (another table, a join, a ``UNION DISTINCT``, a qualified column) reads as nothing.
+    """
+
+    import sqlglot
+
+    try:
+        tree = sqlglot.parse_one(sql, read="bigquery")
+    except sqlglot.errors.SqlglotError:
+        return None
+    if not parent.key:
+        return None
+    branches: list[exp.Expression] = []
+    todo = [tree]
+    while todo:
+        node = todo.pop()
+        if isinstance(node, exp.Union):
+            if node.args.get("distinct") or any(node.args.get(name) for name in ("with", "with_", "order", "limit", "offset", "by_name", "side", "kind")):
+                return None
+            todo += [node.expression, node.this]  # popped left first, so the branches stay in order
+        else:
+            branches.append(node)
+    columns: list[str] = []
+    for branch in branches:
+        if not isinstance(branch, exp.Select) or any(branch.args.get(name) for name in _GENERATED_EXTRA):
+            return None
+        source, where = branch.args.get("from_") or branch.args.get("from"), branch.args.get("where")
+        if source is None or not isinstance(source.this, exp.Table) or where is None:
+            return None
+        if ".".join(part.name for part in source.this.parts) != parent.key:
+            return None
+        if len(branch.expressions) != 2 or not isinstance(branch.expressions[1], exp.Star):
+            return None
+        label = branch.expressions[0]
+        if not (isinstance(label, exp.Alias) and label.alias == "failing_row_condition"
+                and isinstance(label.this, exp.Literal) and label.this.is_string):
+            return None
+        negated = where.this
+        if not (isinstance(negated, exp.Not) and isinstance(negated.this, exp.Paren)):
+            return None
+        condition = negated.this.this
+        try:
+            if sqlglot.parse_one(label.this.name, read="bigquery") != condition:
+                return None  # the label names another condition than the one checked
+        except sqlglot.errors.SqlglotError:
+            return None
+        if (isinstance(condition, exp.Not) and isinstance(condition.this, exp.Is)
+                and isinstance(condition.this.expression, exp.Null) and isinstance(condition.this.this, exp.Column)
+                and not condition.this.this.table and not isinstance(condition.this.this.this, exp.Star)):
+            columns.append(condition.this.this.name)
     return parent.key, tuple(dict.fromkeys(columns))
 
 if TYPE_CHECKING:

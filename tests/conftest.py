@@ -88,6 +88,8 @@ def isolated_state(request, _homes, monkeypatch):
         parent = _homes[0] / str(next(_homes[1]))
         os.mkdir(parent)
     monkeypatch.setenv("KUMOSQL_HOME", str(parent / "kumosql-home"))
+    # a test that ran the UI's main() let its process write state; the next test on the worker starts without that
+    monkeypatch.setattr("kumosql.state._WRITES_ALLOWED", False)
 
 
 #: The threads ``kumosql.live_graph`` starts in the background for a loaded project.
@@ -223,6 +225,42 @@ def _children_import_this_checkout():
         os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, [src, current]))
 
 
+#: what ``KUMOSQL_HOME`` and ``KUMOSQL_ALLOW_STATE_WRITES`` were before the run, restored when it ends
+_OUTER_ENV: dict[str, str | None] = {}
+
+
+def _session_home(config) -> None:
+    """Point ``KUMOSQL_HOME`` at a throwaway folder for the whole run, before anything is collected.
+
+    ``isolated_state`` gives each test its own folder, but only while that test runs: code that runs at import or
+    collection time, and module- or session-scoped fixtures (set up before any function fixture), saw the developer's
+    environment, so they read and could write the real ``%APPDATA%\\kumosql`` (or a ``KUMOSQL_HOME`` the developer
+    set). Now they see this folder; child processes inherit it too. ``KUMOSQL_ALLOW_STATE_WRITES`` is cleared, so a
+    test sees the write guard of ``kumosql.state`` as a user's script would."""
+
+    import tempfile
+
+    for name in ("KUMOSQL_HOME", "KUMOSQL_ALLOW_STATE_WRITES"):
+        _OUTER_ENV[name] = os.environ.get(name)
+    folder = tempfile.mkdtemp(prefix="kumosql-test-home-")
+    config._kumosql_session_home = folder
+    os.environ["KUMOSQL_HOME"] = os.path.join(folder, "kumosql-home")
+    os.environ.pop("KUMOSQL_ALLOW_STATE_WRITES", None)
+
+
+def pytest_unconfigure(config):
+    import shutil
+
+    folder = getattr(config, "_kumosql_session_home", None)
+    for name, value in _OUTER_ENV.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+    if folder:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
 def pytest_configure(config):
     """Run DuckDB single-threaded without the pandas probe, make child processes import this checkout, and record
     every run in the shared test history (tools/test_history.py; a no-op without a history folder)."""
@@ -230,6 +268,7 @@ def pytest_configure(config):
     _single_threaded_duckdb()
     _no_pandas_probe()
     _children_import_this_checkout()
+    _session_home(config)
     sys.path.insert(0, str(TOOLS))
     try:
         import test_history

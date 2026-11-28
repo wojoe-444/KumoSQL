@@ -459,6 +459,33 @@ def test_cli_profiles_a_duckdb_file_and_reports_errors(tmp_path, capsys):
     assert data_profile_cli.main(["--duckdb", str(database), "t", "--sample-percent", "0", "--no-save"]) == 2
 
 
+def test_help_and_summary_print_on_a_redirected_cp1252_windows_console(tmp_path):
+    """``profile-table --help`` crashed when piped on a cp1252 console (an arrow in the help text; #955, as #939 fixed
+    for reconcile and key-check). The summary printed after a profile can hold any character of the data too."""
+
+    import os
+    import subprocess
+    import sys
+
+    env = {**os.environ, "PYTHONIOENCODING": "cp1252"}  # what a redirected Windows console encodes with, strictly
+    env.pop("PYTHONUTF8", None)
+    assert data_profile_cli._parser().format_help().isascii()
+    done = subprocess.run([sys.executable, "-m", "kumosql", "profile-table", "--help"], capture_output=True, env=env, timeout=120)
+    assert done.returncode == 0, done.stderr.decode("cp1252", "replace")[-600:]
+    assert b"(default: Settings > Scopes)" in b" ".join(done.stdout.split())
+
+    csv = tmp_path / "cities.csv"
+    csv.write_text("city,n\n東京,1\n東京,2\nKöln → Bonn,3\n", encoding="utf-8")
+    target = tmp_path / "summary.md"
+    done = subprocess.run([sys.executable, "-m", "kumosql", "profile-table", "--file", str(csv), "-o", str(target)],
+                          capture_output=True, env=env, timeout=120)
+    assert done.returncode == 0, done.stderr.decode("cp1252", "replace")[-600:]
+    printed = done.stdout.decode("cp1252")
+    assert "\\u6771\\u4eac" in printed and "Rows: 3" in printed  # escaped where the console has no such character
+    assert "東京" in target.read_text(encoding="utf-8")  # the -o file keeps every character
+    assert b"saved:" in done.stderr
+
+
 def test_cli_dry_run_prints_queries_and_estimates_without_running(db, monkeypatch, capsys):
     fake = FakeBigQuery(db, monkeypatch)
     monkeypatch.setattr(scope_queries, "dry_run", lambda sql, column=None, *, project=None, max_bytes=None: {"estimated_bytes": 123})

@@ -330,6 +330,72 @@ def test_config_the_compiler_accepts_is_not_reported(tmp_path):
     assert not codes(pl, "invalid_config")
 
 
+# Each case below was compiled with @dataform/cli 3.0.71 (dataformCoreVersion 3.0.71) on 2026-11-28: "rejects" means
+# the compiler printed `Unexpected property "assertions"` (or "uniqueKey", "uniqueKeys") for that file, "accepts" that
+# the declaration was in the compiled graph.
+DECLARATION_REJECTED = {
+    "a_ukey.sqlx": 'config { type: "declaration", schema: "raw", name: "a_ukey", assertions: { uniqueKey: ["id"] } }\n',
+    "a_nonnull.sqlx": 'config { type: "declaration", schema: "raw", name: "a_nonnull", assertions: { nonNull: ["id"] } }\n',
+    "a_empty_list.sqlx": 'config { type: "declaration", schema: "raw", name: "a_empty_list", assertions: { nonNull: [] } }\n',
+    "top_ukey.sqlx": 'config { type: "declaration", schema: "raw", name: "top_ukey", uniqueKey: ["id"] }\n',
+    "top_ukeys.sqlx": 'config { type: "declaration", schema: "raw", name: "top_ukeys", uniqueKeys: [["id"]] }\n',
+}
+DECLARATION_ACCEPTED = {
+    "empty.sqlx": 'config { type: "declaration", schema: "raw", name: "empty", assertions: {} }\n',
+    "empty_comment.sqlx": ('config {\n  type: "declaration", schema: "raw", name: "empty_comment",\n'
+                           '  assertions: {\n    // nothing yet\n  },\n}\n'),
+}
+
+
+def test_a_declaration_key_dataform_rejects_is_reported_and_still_read(tmp_path):
+    """#938 reads a declaration's keys as the project's claim; Dataform 3.0.71 refuses them, so the loader says so."""
+
+    pl = project(tmp_path, {**DECLARATION_REJECTED, **DECLARATION_ACCEPTED,
+                            "reader.sqlx": 'config { type: "view" }\nSELECT id FROM ${ref("a_ukey")}\n'})
+    found = {path: message for path, message in codes(pl, "invalid_config")}
+    assert set(found) == {f"definitions/{name}" for name in DECLARATION_REJECTED}
+    assert found["definitions/a_ukey.sqlx"] == ("config key 'assertions' must be empty ({}) for type 'declaration', "
+                                                "so Dataform rejects the project")
+    assert "'uniqueKey' is not accepted for type 'declaration'" in found["definitions/top_ukey.sqlx"]
+    assert "'uniqueKeys' is not accepted for type 'declaration'" in found["definitions/top_ukeys.sqlx"]
+    # still read, as before: the key is the project's claim, and the declared tables stay in the graph
+    assert pl.source_unique_keys == {"p.raw.a_ukey": (("id",),), "p.raw.top_ukey": (("id",),), "p.raw.top_ukeys": (("id",),)}
+    assert {"p.raw.a_ukey", "p.raw.empty", "p.raw.empty_comment"} <= set(pl.sources)
+    assert set(pl.upstream["p.ds.reader"]) == {"p.raw.a_ukey"}
+
+
+def test_a_declare_call_dataform_rejects_is_reported_by_table(tmp_path):
+    pl = project(tmp_path, {
+        "decl.js": ('declare({ schema: "raw", name: "plain" });\n'
+                    'declare({ schema: "raw", name: "empty", assertions: {} });\n'
+                    'declare({ schema: "raw", name: "keyed", uniqueKey: ["id"] });\n'
+                    'declare({ schema: "raw", name: "asserted", assertions: { uniqueKey: ["id"] } });\n'
+                    'declare({ schema: "raw", name: "listed", uniqueKeys: [["id"]] });\n'
+                    'declare({ schema: "raw", name: "nonnull", assertions: { nonNull: [] } });\n'
+                    'declare({ schema: "raw", name: "computed", assertions: shared });\n'),  # not known: not judged
+    })
+    found = codes(pl, "invalid_config")
+    assert [path for path, _ in found] == ["definitions/decl.js"] * 4
+    assert [message for _, message in found] == [
+        "declare() of keyed: config key 'uniqueKey' is not accepted for type 'declaration', so Dataform rejects the project",
+        "declare() of asserted: config key 'assertions' must be empty ({}) for type 'declaration', so Dataform rejects the project",
+        "declare() of listed: config key 'uniqueKeys' is not accepted for type 'declaration', so Dataform rejects the project",
+        "declare() of nonnull: config key 'assertions' must be empty ({}) for type 'declaration', so Dataform rejects the project",
+    ]
+    assert pl.source_unique_keys == {"p.raw.keyed": (("id",),), "p.raw.asserted": (("id",),), "p.raw.listed": (("id",),)}
+    assert {"p.raw.plain", "p.raw.empty", "p.raw.computed"} <= set(pl.sources)
+
+
+def test_a_table_may_keep_its_assertions_and_a_declaration_its_columns():
+    from kumosql.pipeline_loading import _declaration_problems
+
+    assert _declaration_problems('{ schema: "raw", name: "t", columns: { id: "the key" }, description: "uniqueKey: x" }') == []
+    assert _declaration_problems('{ name: "t", uniqueKey: ["id"], ...rest }') == []  # the spread may replace it: not known
+    assert _declaration_problems('{ name: "t", assertions: {/* none */} }') == []
+    assert _declaration_problems('config { type: "declaration", assertions: { uniqueKey: ["id"] } }', top_level_keys=False) == [
+        "config key 'assertions' must be empty ({}) for type 'declaration'"]
+
+
 # --------------------------------------------------------------- JavaScript-published actions
 
 PUBLISH = '''

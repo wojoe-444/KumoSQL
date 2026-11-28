@@ -189,6 +189,119 @@ def decode_sql(data: bytes) -> str:
     return text.strip()
 
 
+#: what to run in Windows PowerShell 5.1 before piping non-ASCII SQL (its default $OutputEncoding is ASCII)
+_PS_UTF8 = "$OutputEncoding = [System.Text.UTF8Encoding]::new($false)"
+#: quoted text and comments, where a ? is part of the text (outside them a ? is a query parameter)
+_QUOTED = re.compile(r"'''.*?'''|\"\"\".*?\"\"\"|'(?:[^'\\\n]|\\.)*'|\"(?:[^\"\\\n]|\\.)*\"|`[^`]*`|--[^\n]*|#[^\n]*|/\*.*?\*/", re.S)
+#: a ? that touches a letter: where Windows PowerShell 5.1 left a non-ASCII letter it could not encode
+_LETTER_MARK = re.compile(r"[\w?]*(?:[^\W\d_]\?|\?[^\W\d_])[\w?]*")
+#: runs of the characters Windows-1252 has above ASCII: UTF-8 read as Windows-1252 turns é into such a run (Ã©)
+_CP1252_RUN = re.compile("[\u0080-\u00ff\u0152\u0153\u0160\u0161\u0178\u017d\u017e\u0192\u02c6\u02dc\u2013\u2014"
+                         "\u2018-\u201a\u201c-\u201e\u2020-\u2022\u2026\u2030\u2039\u203a\u20ac\u2122]{2,}")
+_CP1252_UNDEFINED = "\x81\x8d\x8f\x90\x9d"  # bytes Windows-1252 leaves undefined; Windows reads them as these characters
+
+
+def _cp1252_bytes(text: str) -> bytes | None:
+    try:
+        return b"".join(bytes([ord(c)]) if c in _CP1252_UNDEFINED else c.encode("cp1252") for c in text)
+    except UnicodeEncodeError:
+        return None
+
+
+#: the shells that are Windows PowerShell 5.1, whose default ``$OutputEncoding`` is ASCII (PowerShell 7, pwsh.exe, pipes UTF-8)
+WINDOWS_POWERSHELL = ("powershell.exe", "powershell_ise.exe")
+_DETECT = object()
+
+
+def piping_shell() -> str | None:
+    """The program that started this one, lower case (``powershell.exe``, ``cmd.exe``, ``bash.exe``), on Windows only.
+
+    Python launchers (a virtual environment's ``python.exe`` starts the real one, ``py.exe`` too) are skipped, so this is
+    the shell a command was typed in. ``None`` elsewhere, or when the process table cannot be read."""
+
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class Entry(ctypes.Structure):  # PROCESSENTRY32W
+            _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
+                        ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wintypes.DWORD),
+                        ("cntThreads", wintypes.DWORD), ("th32ParentProcessID", wintypes.DWORD),
+                        ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260)]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        kernel32.Process32FirstW.argtypes = kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(Entry)]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        snapshot = kernel32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+        if not snapshot or snapshot == wintypes.HANDLE(-1).value:
+            return None
+        table: dict[int, tuple[int, str]] = {}
+        try:
+            entry = Entry()
+            entry.dwSize = ctypes.sizeof(Entry)
+            more = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+            while more:
+                table[entry.th32ProcessID] = (entry.th32ParentProcessID, entry.szExeFile.lower())
+                more = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+        finally:
+            kernel32.CloseHandle(snapshot)
+    except (OSError, AttributeError, ValueError):
+        return None
+    pid = os.getpid()
+    for _ in range(8):
+        parent = table.get(pid, (None, ""))[0]
+        if parent is None or parent not in table:
+            return None
+        name = table[parent][1]
+        if not (name.startswith("python") or name in ("py.exe", "pyw.exe", "uv.exe")):
+            return name
+        pid = parent
+    return None
+
+
+def stdin_warnings(text: str, *, shell: object = _DETECT) -> list[str]:
+    """Signs that the shell garbled the SQL on its way to stdin, as warnings for the summary (the query still runs).
+
+    Each one is a sign, not proof, so nothing is refused: a query may mean a ``?`` in a string, or look for mojibake in
+    the data. Valid UTF-8 text with its own non-ASCII characters (``'café'``, ``'東京'``) gives none.
+
+    * ``\\ufffd``: a program before this one could not decode some text and replaced it.
+    * Mojibake: a run such as ``Ã©`` that is exactly the UTF-8 bytes of another text read as Windows-1252, which is
+      what Windows PowerShell 5.1 makes of a UTF-8 file without a byte-order mark read by ``Get-Content``.
+    * Piped by Windows PowerShell 5.1 (``shell``: the program that started this one, by default :func:`piping_shell`),
+      SQL that is all ASCII and has a ``?`` touching a letter inside quotes or a comment (``'caf?'``): that shell pipes
+      text in ``$OutputEncoding``, ASCII by default, so every non-ASCII character arrives as ``?``. A ``?`` outside
+      quotes is a query parameter and never counts, and no other shell (cmd, PowerShell 7, bash) is suspected.
+    """
+
+    found: list[str] = []
+    if "\ufffd" in text:
+        found.append("stdin: the SQL holds U+FFFD replacement characters, so a program before this one could not decode "
+                     "some of it and a string or name may differ from what was written; pass the SQL in a UTF-8 file")
+    for run in _CP1252_RUN.findall(text):
+        data = _cp1252_bytes(run)
+        try:
+            fixed = data.decode("utf-8") if data is not None else None
+        except UnicodeDecodeError:
+            continue
+        if fixed is not None and fixed != run:
+            found.append(f"stdin: {_clip(run, 30)!r} looks like the UTF-8 text {_clip(fixed, 30)!r} read as Windows-1252 "
+                         "(Get-Content in Windows PowerShell 5.1 reads a file without a byte-order mark that way); pass the "
+                         "file itself, or read it with Get-Content -Encoding UTF8")
+            break
+    if text.isascii():
+        marks = [m.group(0) for quoted in _QUOTED.finditer(text) for m in _LETTER_MARK.finditer(quoted.group(0))]
+        if marks and (piping_shell() if shell is _DETECT else shell) in WINDOWS_POWERSHELL:  # the process table only when needed
+            found.append(f"stdin: {_clip(marks[0], 30)!r} has a ? next to a letter, as Windows PowerShell 5.1 leaves a "
+                         f"non-ASCII character it pipes ('café' arrives as 'caf?'). If the ? is meant, ignore this; "
+                         f"otherwise pass the SQL in a file, or run {_PS_UTF8} first")
+    return found
+
+
 def read_sql(source: str, stdin: io.BufferedIOBase | None) -> str:
     if source == "-":
         if stdin is None:
@@ -196,6 +309,13 @@ def read_sql(source: str, stdin: io.BufferedIOBase | None) -> str:
         if getattr(stdin, "isatty", lambda: False)():
             raise UsageError("- reads the SQL from stdin, but nothing was piped in; pipe the SQL or give a file")
         data = stdin.read()
+        try:
+            text = decode_sql(data)
+        except UsageError:
+            raise UsageError("the SQL piped to stdin is not valid UTF-8 or UTF-16 text: the shell encoded it in another "
+                             f"code page. In Windows PowerShell 5.1 run {_PS_UTF8} first, or pass the SQL in a UTF-8 "
+                             "file") from None
+        return _checked(text)
     else:
         path = Path(source)
         if not path.is_file():
@@ -205,7 +325,10 @@ def read_sql(source: str, stdin: io.BufferedIOBase | None) -> str:
             data = path.read_bytes()
         except OSError as exc:
             raise UsageError(f"could not read the SQL file: {exc.strerror or exc}") from None
-    text = decode_sql(data)
+    return _checked(decode_sql(data))
+
+
+def _checked(text: str) -> str:
     if not text:
         raise UsageError("the SQL is empty")
     if len(text) > MAX_SQL_CHARS:
@@ -878,6 +1001,8 @@ def execute(args, summary: dict, stdin, bigquery=None) -> None:
     fmt = args.format or ("csv" if args.output is not None and args.output.suffix.lower() == ".csv" else "json")
     checks = Preflight()
     summary["checked"], summary["not_checked"], summary["warnings"] = checks.checked, checks.not_checked, checks.warnings
+    if args.source == "-":  # first in the list, so a cut summary keeps them
+        checks.warnings.extend(stdin_warnings(sql))
     preflight(sql, static=not args.no_preflight, snapshot=args.schema_snapshot, need_tree=runner.backend == "duckdb", result=checks)
     text = runner.translate(checks.tree) if runner.backend == "duckdb" else sql
     plan = runner.plan(text)

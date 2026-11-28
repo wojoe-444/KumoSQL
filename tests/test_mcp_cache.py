@@ -5,6 +5,7 @@ and calls of ``qualify`` (the first step of tracing a model) counted from outsid
 """
 
 import json
+import os
 import threading
 from dataclasses import fields
 from pathlib import Path
@@ -454,6 +455,9 @@ def test_replaying_the_saved_trace_of_the_106_model_public_project_equals_a_cold
 
 def test_the_default_cache_folder_is_outside_the_project_even_when_the_platform_cache_points_into_it(tmp_path, monkeypatch):
     project = write_project(tmp_path / "proj", definitions(2))
+    home = os.environ["KUMOSQL_HOME"]  # every test has one (tests/conftest.py): the cache goes there, not to the user's
+    assert mcp_cache.default_cache_dir(project) == Path(home) / "mcp-cache"
+    monkeypatch.delenv("KUMOSQL_HOME")
     monkeypatch.delenv("LOCALAPPDATA", raising=False)
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "usercache"))
     monkeypatch.setattr(mcp_cache.sys, "platform", "linux")
@@ -461,6 +465,8 @@ def test_the_default_cache_folder_is_outside_the_project_even_when_the_platform_
     monkeypatch.setenv("XDG_CACHE_HOME", str(project / ".cache"))  # a cache location pointed into the checkout
     chosen = mcp_cache.default_cache_dir(project)
     assert not mcp_cache._inside(chosen, project) and str(project) not in str(chosen)
+    monkeypatch.setenv("KUMOSQL_HOME", str(project / "home"))  # a home inside the project is not used either
+    assert not mcp_cache._inside(mcp_cache.default_cache_dir(project), project)
 
 
 def test_concurrent_saves_and_loads_never_show_a_half_written_file(tmp_path):

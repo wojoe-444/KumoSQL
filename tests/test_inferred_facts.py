@@ -135,6 +135,30 @@ def test_declared_assertions_are_labelled_declared_and_the_query_is_labelled_apa
     assert "never NULL: customer_id (declared)" in lines
 
 
+def test_a_compiled_graph_declares_the_non_null_columns_of_its_generated_assertions():
+    """``dataform compile --json`` keeps no assertions block: the nonNull of ``checked`` is its generated rowConditions check."""
+
+    from kumosql.pipeline_loading import load_compiled_graph
+
+    def target(schema, name):
+        return {"database": "p", "schema": schema, "name": name}
+
+    graph = {
+        "tables": [{"type": "table", "target": target("ds", "checked"), "fileName": "definitions/checked.sqlx",
+                    "query": "SELECT order_id, customer_id FROM `p.src.raw_orders`", "dependencyTargets": [target("src", "raw_orders")]}],
+        "assertions": [{
+            "query": ("\nSELECT\n  'customer_id IS NOT NULL' AS failing_row_condition,\n  *\nFROM `p.ds.checked`\n"
+                      "WHERE NOT (customer_id IS NOT NULL)\n"),
+            "fileName": "definitions/checked.sqlx", "target": target("ds_assert", "ds_checked_assertions_rowConditions"),
+            "dependencyTargets": [target("ds", "checked")], "parentAction": target("ds", "checked"),
+        }],
+        "declarations": [{"target": target("src", "raw_orders")}],
+    }
+    served = mcp_server.AgentServer(Session(load_compiled_graph(graph, source_schema=SOURCE)))
+    lines, _ = facts(served, "checked")
+    assert "never NULL: customer_id (declared)" in lines
+
+
 def test_an_incremental_table_gets_no_facts_from_its_query_and_the_reason_is_kept(served):
     from kumosql import inferred_facts
 

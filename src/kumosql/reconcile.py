@@ -410,22 +410,55 @@ def _crosswalk_from_data(data: object, source: str, left_table: str | None, righ
 
 
 def _saved_crosswalk(left_table: str | None, right_table: str | None) -> Crosswalk:
+    """Every saved entry for these two tables (``equivalences.load_all``), read as a crosswalk file reads its entries.
+
+    ``equal`` and ``differs`` pairs are compared under their mapped names, a ``differs`` or ``missing`` entry's
+    ``explanation`` names the rule for its columns, and ``missing`` columns are skipped. An entry saved the other way
+    round is reversed. Nothing here changes what a proof reads: proofs take ``equivalences.load()``, ``equal`` only."""
+
     from . import equivalences
 
     if not (left_table and right_table):
         return Crosswalk("saved", (), ("saved equivalences name tables; --left or --right is a query, so none applied",))
-    for item in equivalences.load():
+    links: list[Link] = []
+    notes: list[str] = []
+    pairs: dict[tuple[str, str], None] = {}
+    for item in equivalences.load_all():
+        if item.lonely:  # a table recorded as having no counterpart: nothing to map, but worth saying
+            named = item.left or item.right
+            if _tables_match(named, left_table) or _tables_match(named, right_table):
+                notes.append(f"the saved crosswalk records {named} as having no counterpart")
+            continue
         if _tables_match(item.left, left_table) and _tables_match(item.right, right_table):
-            return Crosswalk("saved", tuple(Link(a, b, "saved") for a, b in item.columns),
-                             (f"columns mapped by the saved equivalence {item.label}",))
-        if _tables_match(item.left, right_table) and _tables_match(item.right, left_table):
-            return Crosswalk("saved", tuple(Link(b, a, "saved") for a, b in item.columns),
-                             (f"columns mapped by the saved equivalence {item.label}",))
-    return Crosswalk("saved", (), ("no saved equivalence links these two tables; columns are matched by name",))
+            swap = False
+        elif _tables_match(item.left, right_table) and _tables_match(item.right, left_table):
+            swap = True
+        else:
+            continue
+        pairs[(item.right, item.left) if swap else (item.left, item.right)] = None
+        explanation = item.explanation or ""
+        for a, b in item.columns:
+            links.append(Link(b, a, item.status, explanation) if swap else Link(a, b, item.status, explanation))
+        if item.status == "equal":
+            notes.append(f"columns mapped by the saved equivalence {item.label}")
+        elif item.status == "missing":
+            notes.append(f"columns skipped by the saved crosswalk record {item.label}")
+        elif item.columns:
+            notes.append(f"columns mapped by the saved crosswalk record {item.label}")
+        else:
+            notes.append(f"the saved crosswalk record {item.label} says the tables correspond but hold different rows")
+    if len(pairs) > 1:
+        named = "; ".join(f"{a} and {b}" for a, b in pairs)
+        raise ReconcileError(f"--map saved: {left_table} and {right_table} match saved entries for more than one pair of "
+                             f"tables ({named}); give --left and --right as full project.dataset.table names")
+    if not pairs:
+        notes.append("no saved equivalence or crosswalk record links these two tables; columns are matched by name")
+    return Crosswalk("saved", tuple(links), tuple(notes))
 
 
 def load_crosswalk(spec: object, *, left_table: str | None = None, right_table: str | None = None) -> Crosswalk:
-    """A column crosswalk from a YAML/JSON file, from data already read, or ``"saved"`` (the saved equivalences).
+    """A column crosswalk from a YAML/JSON file, from data already read, or ``"saved"`` (every saved entry for the two
+    tables: the ``equal`` declarations and the ``differs`` and ``missing`` crosswalk records).
 
     A file is a list of entries ``{left: table, right: table, columns: [[left_col, right_col], ...], status,
     explanation}`` (an entry for other tables is skipped; one for the tables the other way round is reversed),

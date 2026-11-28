@@ -695,12 +695,39 @@
     const right = field("project.dataset.table_b", "Table B");
     const pairs = field("x = y, amount = total", "Columns of A = columns of B");
     const whole = h("input", { type: "checkbox", id: "equivalence-whole", "aria-label": "Same rows in every column" });
+    // Remove takes exactly the entry on its row (not every entry of the pair), as the server listed it.
+    const removeButton = (item) => h("button", { type: "button", class: "toolbar-button", text: "Remove", onclick: async () => {
+      try { await repoCall("POST", "/api/equivalences/remove", { entry: item }); setStatus("Removed"); await refresh(); } catch (error) { setStatus(error.message, true); }
+    } });
     const drawList = (items) => list.replaceChildren(...items.map((item) => h("div", { class: "sp-row" },
       h("span", { text: `${item.left} ≡ ${item.right}${item.columns.length ? ` (${item.columns.map((p) => p.join(" = ")).join(", ")})` : ""}${item.whole ? ", whole table" : ""}` }),
-      h("button", { type: "button", class: "toolbar-button", text: "Remove", onclick: async () => {
-        try { await repoCall("POST", "/api/equivalences/remove", { right: item.right }); await refresh(); } catch (error) { setStatus(error.message, true); }
-      } }))));
-    const refresh = async () => drawList((await repoCall("GET", "/api/equivalences")).equivalences);
+      removeButton(item))));
+    // differs and missing entries: recorded differences between two versions of a pipeline, never used by a proof
+    const records = h("div", { class: "sp-list" });
+    const recordsHint = h("p", { class: "sp-row-hint" });
+    const recordRow = (item) => {
+      const facts = [
+        item.status === "missing" && item.explanation ? `explained by ${item.explanation}` : "",
+        item.verified_at ? `verified ${item.verified_at}` : "",
+      ].filter(Boolean).join("; ");
+      return h("div", { class: "sp-row" },
+        h("div", { class: "sp-row-text" },
+          h("span", { class: "sp-row-label", text: `${item.status === "missing" ? "Missing" : "Differs"}: ${item.label}` }),
+          facts ? h("p", { class: "sp-row-hint", text: facts }) : null,
+          item.evidence ? h("details", {}, h("summary", { text: "Evidence" }), h("pre", { class: "sp-pre", text: item.evidence })) : null),
+        removeButton(item));
+    };
+    const drawRecords = (items) => {
+      records.replaceChildren(...items.map(recordRow));
+      recordsHint.textContent = items.length
+        ? "Proofs never use these. Add more with python -m kumosql equivalence add --status differs or --status missing."
+        : "None saved. Record a difference with python -m kumosql equivalence add --status differs or --status missing; proofs never use them.";
+    };
+    const refresh = async () => {
+      const saved = await repoCall("GET", "/api/equivalences");
+      drawList(saved.equivalences);
+      drawRecords(saved.crosswalk || []);
+    };
     const save = async () => {
       const columns = pairs.value.split(",").map((part) => part.split("=").map((name) => name.trim())).filter((pair) => pair.some(Boolean));
       try {
@@ -741,6 +768,9 @@
         h("button", { type: "button", class: "toolbar-button", text: "Save", onclick: save }),
         h("button", { type: "button", class: "toolbar-button", text: "Compare tables", onclick: compare })),
       verdict, verdictDetail,
+      h("h4", { class: "sp-heading", text: "Crosswalk records" }),
+      recordsHint,
+      records,
     );
     refresh().catch((error) => setStatus(error.message, true));
 
@@ -831,7 +861,7 @@
     datasources: "data sources source query sql bigquery table populate cache fields columns applies to",
     scopes: "scopes scope rule rules filter condition submitter project dataset field limit active",
     analysis: "analysis lineage column tracing time limit seconds timeout slow model budget",
-    solver: "solver prover proof prove equivalent equivalence z3 smt rewrite verification keys not null time limit",
+    solver: "solver prover proof prove equivalent equivalence z3 smt rewrite verification keys not null time limit crosswalk differs missing",
     catalogs: "catalog catalogs owned owns team ownership tables views functions udf procedures dataform workbooks rule rules",
     tagrules: "tag tags rules rule label retired batch tagging dataset schema table view function udf procedure objects",
     formatting: `sql formatting sqlfluff configuration profile ${FORMAT_FIELDS.map((field) => `${field.label} ${field.hint}`).join(" ")}`.toLowerCase(),
