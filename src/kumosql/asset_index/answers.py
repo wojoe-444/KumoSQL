@@ -559,6 +559,7 @@ class Asker:
                        "BI workbooks are read for their data sources only")
         answer.next("exact=true adds each reference's character offsets, name parts and file hash (what a rename needs); "
                     "kind=framework_ref (or qualified_name, yaml_name, markdown_link, ...) narrows the list.")
+        answer.next("To rename the table everywhere: python -m kumosql rename-asset OLD NEW --plan (then --apply and --check).")
         return answer
 
     def _scan_now(self, text: str) -> tuple[list[dict], list[tuple[str, str]]]:
