@@ -292,7 +292,10 @@ class UIHandler(BaseHTTPRequestHandler):
         if self.path == "/api/equivalences":
             from . import equivalences
 
-            self._json(200, {"equivalences": [item.to_json() for item in equivalences.load()]})
+            # equal declarations (what proofs assume) and the differs/missing crosswalk records, kept apart
+            entries = [{**item.to_json(), "label": item.label} for item in equivalences.load_all()]
+            self._json(200, {"equivalences": [e for e in entries if e["status"] == "equal"],
+                             "crosswalk": [e for e in entries if e["status"] != "equal"]})
             return
         if self.path == "/api/prover":
             from . import prover_context
@@ -748,7 +751,11 @@ class UIHandler(BaseHTTPRequestHandler):
                 if self.path == "/api/equivalences":
                     result = {"added": equivalences.add(payload).to_json()}
                 elif self.path == "/api/equivalences/remove":
-                    result = {"removed": equivalences.remove(payload.get("right"))}
+                    if "entry" in payload:  # exactly one saved entry, as GET listed it
+                        result = {"removed": equivalences.remove_entry(payload.get("entry"))}
+                    else:  # every entry of one status for a table, as `equivalence remove` does (equal by default)
+                        result = {"removed": equivalences.remove(payload.get("right"), payload.get("left"),
+                                                                 payload.get("status", "equal"))}
                 elif self.path == "/api/prove-queries":
                     result = pipeline_equivalence.prove_queries(payload.get("left"), payload.get("right"), payload.get("explain") is True)
                 else:
@@ -886,6 +893,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not 0 <= args.port <= 65535:
         parser.error("--port must be between 0 and 65535 (0 picks a free port)")
+    state.allow_writes()  # the UI saves settings, also when a program that embeds it runs main() itself
     console.set_redaction(not args.no_redact and redact.enabled_by_default())
     if args.lookup:
         found = redact.lookup(args.lookup)

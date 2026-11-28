@@ -35,7 +35,7 @@ To show a project in the graph, start with `--project path/to/project`, or conne
 - **Scopes** choose which models, tables, or job records an analysis includes.
 - **Tags** attach your own local labels to objects. They do not update BigQuery labels.
 - **Catalogs** describe the objects your team owns, including objects outside Dataform.
-- **Local data folder** chooses where settings, caches, and logs are stored.
+- **Local data folder** chooses where settings, caches, and logs are stored. Only KumoSQL itself (the app and the `python -m kumosql` commands) changes the saved settings. A script or notebook of your own can read them, but it must call `kumosql.state.allow_writes()` first to change them, so an experiment cannot overwrite your BigQuery projects by accident. For experiments, set `KUMOSQL_HOME` to a folder of their own.
 
 Project files must have relative paths. Windows drive names, colons and paths that escape the temporary folder are refused. When loading a local project, KumoSQL skips linked files and directories and shows gaps for them. Keep the files you want analyzed inside the selected project.
 

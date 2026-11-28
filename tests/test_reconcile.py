@@ -222,6 +222,62 @@ def test_saved_equivalences_are_a_crosswalk(db):
     assert walk.links == () and "no saved equivalence" in walk.notes[0]
 
 
+def test_saved_differs_and_missing_records_join_the_saved_crosswalk(db, database, capsys):
+    """``--map saved`` reads what ``--map FILE`` reads from the listed entries; proofs still see ``equal`` only."""
+
+    equivalences.add({"left": "orders_v1", "right": "orders_v2", "columns": [["amount", "amount_usd"]]})
+    equivalences.add({"left": "orders_v2", "right": "orders_v1", "columns": [["status", "status"]],  # saved the other way round
+                      "status": "differs", "explanation": "shouting"})
+    equivalences.add({"left": "orders_v1", "right": "orders_v2", "columns": [["note", None]], "status": "missing",
+                      "explanation": "notes_dropped"})
+    walk = load_crosswalk("saved", left_table="orders_v1", right_table="orders_v2")
+    assert [(link.left, link.right, link.status, link.explanation, link.missing) for link in walk.links] == [
+        ("amount", "amount_usd", "equal", "", False),
+        ("status", "status", "differs", "shouting", False),
+        ("note", None, "missing", "notes_dropped", True),
+    ]
+    shouting = KnownDiffRule("shouting", "l.status != r.status", "2026-11-01")
+    data = run(db, crosswalk="saved", rules=[REFUNDS, TESTS, shouting]).to_json()
+    assert data["crosswalk"] == "saved" and data["column_map"] == {"amount": "amount_usd"}
+    assert data["compared_columns"] == ["status", "amount"]
+    assert data["skipped_columns"] == [{"column": "note", "side": "left", "reason": "missing", "explanation": "notes_dropped"}]
+    assert data["right_only_columns"] == ["note"]  # the record names the left column only
+    assert data["column_explanations"] == {"status": "shouting", "note": "notes_dropped"}
+    assert {rule["name"]: rule["matched_rows"] for rule in data["rules"]}["shouting"] == 1  # order 5: PAID vs paid
+    notes = " | ".join(data["notes"])
+    assert "saved equivalence" in notes and "columns mapped by the saved crosswalk record" in notes
+    assert "columns skipped by the saved crosswalk record" in notes
+    assert [item.status for item in equivalences.load()] == ["equal"]  # what a proof may assume is unchanged
+
+    reverse = load_crosswalk("saved", left_table="orders_v2", right_table="orders_v1")
+    assert [(link.left, link.right) for link in reverse.links] == [("amount_usd", "amount"), ("status", "status"), (None, "note")]
+
+    assert reconcile_cli.reconcile_main(["--left", "orders_v1", "--right", "orders_v2", "--key", "order_id",
+                                         "--map", "saved", "--duckdb", str(database)]) == 1
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["column_explanations"] == {"status": "shouting", "note": "notes_dropped"}
+
+
+def test_saved_records_without_columns_and_ambiguous_names_are_said_not_guessed():
+    equivalences.add({"left": "proj.old.weekly", "right": None, "status": "missing", "explanation": "retired"})
+    equivalences.add({"left": "proj.old.daily", "right": "proj.mart.daily", "status": "differs", "explanation": "rebuilt"})
+    lonely = load_crosswalk("saved", left_table="old.weekly", right_table="mart.weekly")
+    assert lonely.links == ()
+    assert lonely.notes == ("the saved crosswalk records proj.old.weekly as having no counterpart",
+                            "no saved equivalence or crosswalk record links these two tables; columns are matched by name")
+    whole = load_crosswalk("saved", left_table="proj.old.daily", right_table="proj.mart.daily")
+    assert whole.links == () and "correspond but hold different rows" in whole.notes[0]
+
+    equivalences.add({"left": "p1.ds.orders_v1", "right": "p1.ds.orders_v2", "columns": [["amount", "amount_usd"]]})
+    equivalences.add({"left": "p2.ds.orders_v1", "right": "p2.ds.orders_v2", "columns": [["amount", "total"]]})
+    with pytest.raises(ReconcileError, match="more than one pair of tables"):
+        load_crosswalk("saved", left_table="orders_v1", right_table="orders_v2")
+    exact = load_crosswalk("saved", left_table="p2.ds.orders_v1", right_table="p2.ds.orders_v2")
+    assert [(link.left, link.right) for link in exact.links] == [("amount", "total")]
+    query = load_crosswalk("saved")  # a --left or --right query names no table
+    assert query.links == () and "none applied" in query.notes[0]
+
+
 def test_a_crosswalk_cannot_map_one_column_two_ways(db):
     with pytest.raises(ReconcileError, match="maps the left column"):
         run(db, crosswalk=[{"left": "amount", "right": "amount_usd"}, {"left": "amount", "right": "note"}])

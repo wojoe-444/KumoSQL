@@ -27,6 +27,8 @@ Nested data is covered too. A STRUCT column gets one line per field (`address.ci
 
 A `unique` flag means every value differs (likely a key). `constant` means the column holds one value. `all_null` means it is never filled in.
 
+On a Windows console whose output goes to another program, a value the console cannot show (Chinese text, say) is printed as a code such as `東` instead of stopping the command. Add `-o summary.md` to keep the text exactly.
+
 ## On BigQuery
 
 ```

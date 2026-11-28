@@ -385,6 +385,81 @@ def test_help_lists_every_exit_code(capsys):
 # ------------------------------------------------------------------- the SQL
 
 
+DRY = ("--duckdb", ":memory:", "--dry-run")
+
+
+def test_sql_garbled_on_its_way_to_stdin_is_warned_about_and_still_runs(tmp_path, monkeypatch):
+    """#935: Windows PowerShell 5.1 pipes in ASCII by default, so 'café' arrives as 'caf?'. The summary says so first."""
+
+    monkeypatch.setattr(query_runner, "piping_shell", lambda: "powershell.exe")
+    code, summary, _ = _run("run", "-", *DRY, stdin=b"SELECT 'caf?' AS x")
+    assert code == 0 and summary["status"] == "dry_run"
+    assert summary["warnings"][0].startswith("stdin: 'caf?' has a ? next to a letter")
+    assert "$OutputEncoding = [System.Text.UTF8Encoding]::new($false)" in summary["warnings"][0]
+    sql = tmp_path / "q.sql"
+    sql.write_bytes(b"SELECT 'caf?' AS x")
+    assert not any(w.startswith("stdin:") for w in _run("run", str(sql), *DRY)[1]["warnings"])  # a file is not piped
+
+    monkeypatch.setattr(query_runner, "piping_shell", lambda: "cmd.exe")  # cmd, bash and PowerShell 7 pipe bytes as they are
+    assert _run("run", "-", *DRY, stdin=b"SELECT 'caf?' AS x")[1]["warnings"] == []
+
+    mojibake = "SELECT 'cafÃ©' AS x".encode("utf-8")  # a UTF-8 file read by Get-Content as Windows-1252
+    code, summary, _ = _run("run", "-", *DRY, stdin=mojibake)
+    assert code == 0 and "looks like the UTF-8 text 'é' read as Windows-1252" in summary["warnings"][0]
+    code, summary, _ = _run("run", "-", *DRY, stdin="SELECT 'caf�' AS x".encode("utf-8"))
+    assert code == 0 and "U+FFFD replacement characters" in summary["warnings"][0]
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT 'café' AS a, '東京' AS b, 'Köln → Bonn' AS c",  # valid UTF-8 with its own characters
+    "SELECT 'Été' AS summer, 'Straße' AS street, '¿Qué?' AS q, 'naïve' AS n",
+    "SELECT x FROM t WHERE a = ? AND b = ?",  # query parameters, outside quotes
+    "SELECT 'what?' AS q",  # piped by another shell than Windows PowerShell 5.1 (below)
+])
+def test_valid_sql_on_stdin_gets_no_garbling_warning(sql):
+    for shell in ("cmd.exe", "pwsh.exe", "bash.exe", None):
+        assert query_runner.stdin_warnings(sql, shell=shell) == [], (sql, shell)
+    if "'what?'" not in sql:  # piped by Windows PowerShell 5.1, an ASCII ? beside a letter is suspected, by design
+        assert query_runner.stdin_warnings(sql, shell="powershell.exe") == []
+
+
+def test_the_garbling_signs_and_where_a_question_mark_counts():
+    ps = dict(shell="powershell.exe")
+    assert query_runner.stdin_warnings("SELECT * FROM t WHERE city = 'M?nchen' -- S?o Paulo", **ps)[0].startswith("stdin: 'M?nchen'")
+    assert query_runner.stdin_warnings("SELECT 1 /* caf? */", **ps) and query_runner.stdin_warnings("SELECT `caf?` FROM t", **ps)
+    assert query_runner.stdin_warnings("SELECT x FROM t WHERE y = ?", **ps) == []  # a parameter
+    assert query_runner.stdin_warnings("SELECT '?' AS q, '1?2' AS r", **ps) == []  # no letter beside it
+    assert query_runner.stdin_warnings("SELECT 'itâ€™s' AS x", shell=None)[0].startswith("stdin: 'â€™'")
+    assert query_runner.stdin_warnings("SELECT 'café' AS x", shell=None) == []  # a combining accent is not mojibake
+
+
+def test_stdin_in_another_code_page_names_the_shell_setting():
+    code, summary, _ = _run("run", "-", *DRY, stdin=b"SELECT 'caf\x82' AS x")  # cp437 (the console's OEM page) e as 0x82
+    assert code == query_runner.EXIT_USAGE and summary["error"]["kind"] == "usage"
+    message = summary["error"]["message"]
+    assert "piped to stdin is not valid UTF-8 or UTF-16" in message and "[System.Text.UTF8Encoding]::new($false)" in message
+
+
+@pytest.mark.slow  # starts Windows PowerShell (about 3 s): the periodic full run and `pytest -m slow` run it
+@pytest.mark.skipif(sys.platform != "win32" or shutil.which("powershell") is None, reason="needs Windows PowerShell 5.1")
+def test_windows_powershell_51_piping_non_ascii_sql_is_caught(tmp_path):
+    """The real trap: a here-string with 'café' piped by powershell.exe, with no profile to change $OutputEncoding."""
+
+    script = ("$sql = \"SELECT 'café' AS x\"\n"
+              f"$sql | & '{sys.executable}' -m kumosql q run - --duckdb :memory: --dry-run\n")
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    done = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                          capture_output=True, env=_env(tmp_path), timeout=120)
+    assert done.returncode == 0, (done.stdout, done.stderr)
+    summary = _summary(done.stdout)
+    assert summary["status"] == "dry_run" and summary["warnings"][0].startswith("stdin: 'caf?' has a ? next to a letter")
+    fixed = script.replace("$sql |", "$OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n$sql |")
+    done = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand",
+                           base64.b64encode(fixed.encode("utf-16-le")).decode("ascii")],
+                          capture_output=True, env=_env(tmp_path), timeout=120)
+    assert done.returncode == 0 and _summary(done.stdout)["warnings"] == []  # the documented fix: nothing to warn about
+
+
 def test_byte_order_marks_and_line_ends_are_removed():
     sql = "SELECT 1,\r\n  2\r\n"
     assert query_runner.decode_sql(codecs.BOM_UTF8 + sql.encode("utf-8")) == "SELECT 1,\n  2"

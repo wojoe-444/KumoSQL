@@ -78,7 +78,7 @@ Read it as: of 8 joined rows, 3 match, 2 differ for an agreed reason, and 3 diff
 | `--left`, `--right` | A table (`project.dataset.table`, or `dataset.table` in the billing project on BigQuery; `table` or `schema.table` on DuckDB), a path to a `.sql` file, or an inline `SELECT ...`/`WITH ...` query. A query must be one read-only `SELECT`; it is checked before anything runs |
 | `--key a,b` | The key columns. Write `left_col=right_col` when the name differs on the right; a crosswalk mapping also applies to keys |
 | `--ignore c,d` | Columns not to compare, on either side, case ignored; either name of a crosswalk pair ignores the pair. A key column cannot be ignored |
-| `--map FILE` or `--map saved` | A crosswalk from left to right column names (below), or the saved equivalences (`python -m kumosql equivalence list`) that link these two tables, in either direction |
+| `--map FILE` or `--map saved` | A crosswalk from left to right column names (below), or the saved entries that link these two tables, in either direction: `equal` and `differs` pairs are compared under their mapped names, and `missing` columns are skipped ([the crosswalk](crosswalk.md#look-up-an-entry), `python -m kumosql equivalence list`) |
 | `--rules FILE` | Known-difference rules (below), tried in the order listed |
 | `--float-tolerance ABS`, `--float-relative REL` | How close two floating-point values must be to agree (defaults `1e-12` and `1e-9`; [below](#floating-point-columns)). `0` and `0` compare floats exactly |
 | `--tolerance COL=ABS[:REL]` | One column's own tolerance, replacing the float defaults for it: `price=0.01`, `rate=0:1e-6`, or `score=exact`. It also gives a `NUMERIC` or integer column a tolerance. Comma separated or repeated |

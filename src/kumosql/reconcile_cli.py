@@ -29,7 +29,8 @@ def _common(parser: argparse.ArgumentParser) -> None:
                         help="the key columns, comma separated; write left_col=right_col when the names differ")
     parser.add_argument("--ignore", help="columns not to compare, comma separated")
     parser.add_argument("--map", help="a .yml/.yaml/.json crosswalk of left to right column names, or `saved` for the "
-                                      "saved equivalences (python -m kumosql equivalence list)")
+                                      "saved entries that link the two tables: equal, differs and missing "
+                                      "(python -m kumosql equivalence list)")
     parser.add_argument("--float-tolerance", type=float, default=engine.DEFAULT_FLOAT_ABSOLUTE, metavar="ABS",
                         help="floating-point columns agree when they differ by at most this much "
                              f"(default {engine.DEFAULT_FLOAT_ABSOLUTE:g}), or by --float-relative, whichever is larger")

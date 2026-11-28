@@ -61,18 +61,24 @@ _LOAD, _TRACE_FROM, _TRACE_SPAN, _PROFILES, _ROLES = 2, 5, 85, 92, 96
 def default_cache_dir(root: Path | None = None) -> Path:
     """The platform's per-user cache folder (``~/.cache``, ``~/Library/Caches`` or ``%LOCALAPPDATA%``), then ``kumosql/mcp-cache``.
 
-    It is never inside the project: when the platform folder happens to sit under ``root`` (a cache location
-    pointed into the checkout), the system temporary folder is used instead. The file inside is named by a hash
-    of the project's path (:func:`cache_file`), so projects do not meet. The folder is created only when a file is saved.
+    With ``KUMOSQL_HOME`` set, ``mcp-cache`` in that folder instead, as for KumoSQL's other files: a run pointed at a
+    folder of its own (the tests, an experiment) then leaves nothing in the user's real cache. It is never inside the
+    project: when the folder happens to sit under ``root`` (a cache location pointed into the checkout), the system
+    temporary folder is used instead. The file inside is named by a hash of the project's path (:func:`cache_file`),
+    so projects do not meet. The folder is created only when a file is saved.
     """
 
-    if sys.platform == "win32":
-        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-    elif sys.platform == "darwin":
-        base = Path.home() / "Library" / "Caches"
+    home = os.environ.get("KUMOSQL_HOME")
+    if home:
+        folder = Path(home).expanduser() / "mcp-cache"
     else:
-        base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-    folder = base / "kumosql" / "mcp-cache"
+        if sys.platform == "win32":
+            base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+        elif sys.platform == "darwin":
+            base = Path.home() / "Library" / "Caches"
+        else:
+            base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+        folder = base / "kumosql" / "mcp-cache"
     if root is not None and _inside(folder, Path(root)):
         folder = Path(tempfile.gettempdir()) / f"kumosql-mcp-cache-{os.getuid() if hasattr(os, 'getuid') else 'user'}"
     return folder

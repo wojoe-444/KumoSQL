@@ -31,7 +31,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--duckdb", type=Path, help="profile a table in this DuckDB database file (opened read-only)")
     parser.add_argument("--file", type=Path, help="profile a CSV, Parquet or JSON file with DuckDB")
     parser.add_argument("--project", help="BigQuery billing project (default: the one chosen in Settings)")
-    parser.add_argument("--max-bytes", type=int, help="BigQuery byte cap per query (default: Settings → Scopes)")
+    # help text stays ASCII: a redirected Windows console (cp1252) cannot print an arrow, and --help then crashed
+    parser.add_argument("--max-bytes", type=int, help="BigQuery byte cap per query (default: Settings > Scopes)")
     parser.add_argument("--sample-percent", type=float, help="profile a random share of the rows (above 0, at most 100)")
     parser.add_argument("--row-filter", help="one SQL condition applied to the rows first, such as \"status = 'open'\"")
     parser.add_argument("--columns", help="only these columns, comma separated")
@@ -99,18 +100,32 @@ def main(argv: list[str] | None = None) -> int:
         if not args.no_save:
             saved = data_profile_store.save(profile, args.name or data_profile_store.default_name(table))
     except ByteCapExceeded as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        _write(sys.stderr, f"error: {exc}\n")
         return 3
     except ProfileError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        _write(sys.stderr, f"error: {exc}\n")
         return 2
     text = json.dumps(profile.to_json(), indent=2) + "\n" if args.format == "json" else data_profile_store.to_markdown(profile)
     if args.output:
         args.output.write_text(text, encoding="utf-8")
-    sys.stdout.write(text)
+    _write(sys.stdout, text)
     if saved:
-        print(f"saved: {saved}", file=sys.stderr)
+        _write(sys.stderr, f"saved: {saved}\n")
     return 0
+
+
+def _write(stream, text: str) -> None:
+    """``stream.write(text)``, with a character the console cannot encode written as an escape (``\\u2192``).
+
+    The values of a profile, and the data folder's path, can hold any character; a redirected Windows console encodes
+    with its code page (cp1252), which has none of most of them, so the summary printed after the profile was saved
+    stopped with ``UnicodeEncodeError``. The ``-o`` file is always UTF-8 and keeps every character."""
+
+    try:
+        stream.write(text)
+    except UnicodeEncodeError:
+        encoding = getattr(stream, "encoding", None) or "ascii"
+        stream.write(text.encode(encoding, "backslashreplace").decode(encoding))
 
 
 def _dry_run(table: str, executor, options: dict) -> int:

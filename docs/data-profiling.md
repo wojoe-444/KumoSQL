@@ -18,7 +18,7 @@ python -m kumosql profile-table --file orders.csv                          # .cs
 python -m kumosql profile-table --duckdb warehouse.duckdb orders
 ```
 
-It prints a Markdown summary (`--format json` for the JSON) and saves the profile as `data-profiles/<name>.json` in the [data folder](ui.md) (`--name` to choose the name, `--no-save` to keep nothing, `-o FILE` to also write the printed text). Exit status is 2 when the profile could not be computed and 3 when BigQuery's dry run is over the byte cap.
+It prints a Markdown summary (`--format json` for the JSON) and saves the profile as `data-profiles/<name>.json` in the [data folder](ui.md) (`--name` to choose the name, `--no-save` to keep nothing, `-o FILE` to also write the printed text). Exit status is 2 when the profile could not be computed and 3 when BigQuery's dry run is over the byte cap. A character the console cannot show is printed as an escape such as `東`. That happens with most non-Latin text on a redirected Windows console, which uses cp1252. The `-o` file is UTF-8 and keeps every character. `--help` is plain ASCII, so it prints there too: an arrow in it made it crash, as `reconcile --help` and `key-check --help` did before. `tests/test_main_module.py` checks every command's `--help` for that.
 
 | Option | Effect |
 | --- | --- |
