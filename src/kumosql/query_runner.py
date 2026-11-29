@@ -830,36 +830,74 @@ def dump(summary: dict) -> str:
     return json.dumps(summary, ensure_ascii=True, allow_nan=False)
 
 
-def fit(summary: dict, cap: int) -> str:
-    """``summary`` as one line of at most ``cap`` bytes: head rows go first, then top values, then column statistics,
-    then the lists of warnings. What was left out is counted in ``summary_omitted``."""
+def _fit_field(summary: dict, getter: Callable[[dict], str | None], setter: Callable[[dict, str], None],
+               limit: int, *, max_field_bytes: int = 0) -> None:
+    """Binary-search the longest prefix of a string field that keeps ``dump(summary)`` within ``limit`` bytes
+    (or keeps the JSON-encoded field itself within ``max_field_bytes`` on a first pass)."""
 
+    text = getter(summary)
+    if not text or len(dump(summary).encode("ascii")) <= limit:
+        return
+    lo, hi = 0, len(text)
+    best = ""
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = text if mid == len(text) else (_clip(text, mid) if mid > 3 else text[:mid])
+        setter(summary, candidate)
+        if len(dump(summary).encode("ascii")) <= limit or (
+            max_field_bytes > 0 and len(json.dumps(candidate, ensure_ascii=True).encode("ascii")) <= max_field_bytes
+        ):
+            best = candidate
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    setter(summary, best)
+
+
+def fit(summary: dict, cap: int) -> str:
+    """``summary`` as one line of at most ``cap`` bytes (including the trailing newline): head rows go first, then top
+    values, then column statistics, then the lists of warnings, then oversized string fields. What was left out is
+    counted in ``summary_omitted``."""
+
+    limit = max(0, cap - 1)
     text = dump(summary)
-    if len(text) <= cap:
+    if len(text.encode("ascii")) <= limit:
         return text
     summary["summary_truncated"] = True
     omitted = summary.setdefault("summary_omitted", {"head_rows": 0, "columns": 0, "notes": 0})
     head = summary.get("head")
-    while head and head["rows"] and len(dump(summary)) > cap:
+    while head and head["rows"] and len(dump(summary).encode("ascii")) > limit:
         head["rows"].pop()
         omitted["head_rows"] += 1
-    if head is not None and not head["rows"] and len(dump(summary)) > cap:
+    if head is not None and not head["rows"] and len(dump(summary).encode("ascii")) > limit:
         summary["head"] = head = None  # column names without rows say nothing column_stats does not
     stats = summary.get("column_stats")
-    if stats and len(dump(summary)) > cap:
+    if stats and len(dump(summary).encode("ascii")) > limit:
         for entry in stats:
             entry.pop("top", None)
-    while stats and len(dump(summary)) > cap:
+    while stats and len(dump(summary).encode("ascii")) > limit:
         stats.pop()
         omitted["columns"] += 1
-    if head is not None and len(dump(summary)) > cap:
+    if head is not None and len(dump(summary).encode("ascii")) > limit:
         summary["head"] = None
     for key in ("warnings", "not_checked", "checked"):
-        while summary.get(key) and len(dump(summary)) > cap:
+        while summary.get(key) and len(dump(summary).encode("ascii")) > limit:
             summary[key].pop()
             omitted["notes"] += 1
-    if len(dump(summary)) > cap and summary.get("output"):
+    if len(dump(summary).encode("ascii")) > limit and summary.get("output"):
         summary["output"] = _clip(summary["output"], 200)
+    get_out = lambda s: s.get("output")  # noqa: E731
+    set_out = lambda s, v: s.__setitem__("output", v)  # noqa: E731
+    get_job = lambda s: s.get("job_id")  # noqa: E731
+    set_job = lambda s, v: s.__setitem__("job_id", v)  # noqa: E731
+    get_err = lambda s: s["error"].get("message") if isinstance(s.get("error"), dict) else None  # noqa: E731
+    set_err = lambda s, v: s["error"].__setitem__("message", v)  # noqa: E731
+    # First pass leaves room so one huge field does not wipe out the others; second pass is a hard byte cap.
+    _fit_field(summary, get_out, set_out, limit, max_field_bytes=160)
+    _fit_field(summary, get_job, set_job, limit, max_field_bytes=80)
+    _fit_field(summary, get_err, set_err, limit)
+    _fit_field(summary, get_out, set_out, limit)
+    _fit_field(summary, get_job, set_job, limit)
     return dump(summary)
 
 

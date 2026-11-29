@@ -102,6 +102,8 @@ def _rules_parser() -> argparse.ArgumentParser:
 
 
 def _executor(args: argparse.Namespace):
+    if args.max_bytes is not None and args.max_bytes <= 0:
+        raise engine.ReconcileError("--max-bytes must be above 0")
     if args.duckdb:
         import duckdb
 

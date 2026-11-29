@@ -687,8 +687,14 @@ class _Planner:
                                 f"table's read the same")
         if self.edit_generated and any(f.generated for f in written):
             warnings.append("generated files are edited by hand (--edit-generated): regenerate them when you can")
-        unknown = [{"what": f"references in {row['scope']}", "reason": row["reason"]}
-                   for row in self.index.rows("SELECT * FROM gaps WHERE what = 'references' ORDER BY scope LIMIT 20")]
+        gap_rows = self.index.rows(
+            "SELECT * FROM gaps WHERE what = 'references' "
+            "ORDER BY CASE WHEN scope = 'source' THEN 0 WHEN scope LIKE 'source:%' THEN 1 ELSE 2 END, scope"
+        )
+        unknown = [{"what": f"references in {row['scope']}", "reason": row["reason"]} for row in gap_rows[:20]]
+        if len(gap_rows) > 20:
+            unknown.append({"what": f"{len(gap_rows) - 20} more reference gap(s)",
+                            "reason": "more unscanned or unreadable files in the index were omitted from this list"})
         unknown.append({"what": "files outside the ingested folders",
                         "reason": "only the files the index searched are planned; --check searches the same folders again, so a "
                                   "reference added since the index read them is caught there"})
@@ -985,11 +991,21 @@ def check(renames: Sequence[Rename], roots: Sequence[Path], *, others: Sequence[
                     left.append(item)
     books_left, book_problems = _workbooks_left(found_books.values(), renames)
     not_searched += book_problems
-    passed = not left and (ignore_generated or not generated) and (ignore_workbooks or not books_left)
+    passed = not left and (ignore_generated or not generated) and (ignore_workbooks or not books_left) and not not_searched
     counted = len(left) + (0 if ignore_generated else len(generated)) + (0 if ignore_workbooks else len(books_left))
-    answer = (f"clean: no reference to the old name(s) is left in {files} file(s) under {len(roots)} folder(s)" if passed else
-              f"{counted} old reference(s) left: {len(left)} in files, {len(generated)} in generated files, "
-              f"{len(books_left)} workbook data source(s)")
+    if passed:
+        check_status = "clean"
+        answer = f"clean: no reference to the old name(s) is left in {files} file(s) under {len(roots)} folder(s)"
+    elif counted == 0:
+        check_status = "incomplete"
+        first_ns = not_searched[0]
+        answer = (f"incomplete: {len(not_searched)} path(s) could not be searched "
+                  f"({first_ns.get('path', '')}: {first_ns['reason']})")
+    else:
+        check_status = "old references left"
+        answer = (f"{counted} old reference(s) left: {len(left)} in files, {len(generated)} in generated files, "
+                  f"{len(books_left)} workbook data source(s)"
+                  + (f"; {len(not_searched)} path(s) not searched" if not_searched else ""))
     nexts = []
     if left:
         nexts.append("plan again (python -m kumosql assets refresh, then rename-asset --plan) to rename what is left, or edit it by hand")
@@ -998,8 +1014,10 @@ def check(renames: Sequence[Rename], roots: Sequence[Path], *, others: Sequence[
                      "lets the check pass over them")
     if books_left and not ignore_workbooks:
         nexts.append("change each workbook with the command listed under workbooks; --ignore-workbooks lets the check pass over them")
+    if not_searched:
+        nexts.append("fix the missing or unreadable paths listed under not_searched (or pass --root for the moved folder) and run --check again")
     return {
-        "check": "clean" if passed else "old references left",
+        "check": check_status,
         "passed": passed,
         "answer": answer,
         "renames": [{"old": rename.old, "new": rename.new} for rename in renames],
@@ -1075,6 +1093,8 @@ def render_plan(plan: Mapping, *, limit: int = 50) -> str:
         lines += [f"  {('[' + str(c['s']) + '] ' + c['path']) if c.get('path') else c['table']}: {c['reason']}" for c in plan["check_by_hand"]]
     if plan.get("warnings"):
         lines += ["", "warnings:"] + [f"  ! {w}" for w in plan["warnings"]]
+    if plan.get("unknown"):
+        lines += ["", "unknown:"] + [f"  ? {u['what']}: {u['reason']}" for u in plan["unknown"]]
     lines += ["", "folders:"] + [f"  [{n}] {location}" for n, location in plan["locations"].items()]
     lines.append("")
     if plan["ready"]:
@@ -1106,6 +1126,8 @@ def render_check(result: Mapping, *, limit: int = 50) -> str:
     if result["not_searched"]:
         lines += ["", f"not searched ({len(result['not_searched'])}):"]
         lines += [f"  {n.get('path', '')}: {n['reason']}" for n in result["not_searched"][:limit]]
+        if len(result["not_searched"]) > limit:
+            lines.append(f"  ... {len(result['not_searched']) - limit} more (see --json)")
     if result["searched"]["roots"]:
         lines += ["", "folders:"] + [f"  [{n}] {root}" for n, root in result["searched"]["roots"].items()]
     if result["next"]:

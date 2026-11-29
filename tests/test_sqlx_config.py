@@ -493,3 +493,71 @@ def test_one_label_on_three_hundred_varied_files(tmp_path):
     # Done once, nothing is left to do (a sample of the folder, to keep the test short).
     again = sc.plan_edit(root, 'labels.team = "finance"', ["definitions/m0[0-4]*.sqlx"]).summary()
     assert again["files"] == 50 and again["changed"] == 0
+
+
+def test_negated_type_filters_do_not_unlock_assertion_files():
+    for where in (
+        "type != assertion",
+        "type not in (assertion)",
+        "not (type = assertion)",
+        'type != assertion or tags has "dq"',
+        'type not in (assertion) or tags has "dq"',
+        'not (type = assertion) or tags has "dq"',
+    ):
+        cmd = sc.parse_command(f'tags += "finance" where {where}')
+        assert not cmd.names_assertions, where
+        result = edit(ASSERTION, f'tags += "finance" where {where}')
+        assert result.status == "skipped" and result.category == "assertion", (where, result)
+
+    for where in ("type = assertion", "type in (table, assertion)", "not (type != assertion)"):
+        cmd = sc.parse_command(f'tags += "finance" where {where}')
+        assert cmd.names_assertions, where
+        result = edit(ASSERTION, f'tags += "finance" where {where}')
+        assert result.status == "changed", (where, result)
+
+
+def test_apply_saved_plan_rejects_backslashes_drives_and_escaping_paths(tmp_path):
+    root = project(tmp_path, {"a.sqlx": 'config { type: "table" }\nSELECT 1\n'})
+    outside = tmp_path / "outside.sqlx"
+    outside_text = 'config { type: "table" }\nSELECT 2\n'
+    outside.write_text(outside_text, encoding="utf-8")
+    outside_bytes = outside.read_bytes()
+    outside_sha = hashlib.sha256(outside_bytes).hexdigest()
+    outside_after = sc.edit_file(outside_bytes, "outside.sqlx", sc.parse_command('tags += "x"')).sha256_after
+
+    for bad_path in (
+        "..\\outside.sqlx",
+        "definitions\\a.sqlx",
+        "definitions\\..\\..\\outside.sqlx",
+        "C:definitions/a.sqlx",
+        f"{tmp_path.drive}\\outside.sqlx" if tmp_path.drive else "C:\\outside.sqlx",
+        "D:/outside.sqlx",
+        "/outside.sqlx",
+        "definitions/../../outside.sqlx",
+        "",
+    ):
+        saved = {
+            "kind": sc.PLAN_KIND,
+            "version": sc.PLAN_VERSION,
+            "command": 'tags += "x"',
+            "files": [{"path": bad_path, "sha256": outside_sha, "sha256_after": outside_after}],
+        }
+        written, _ = sc.apply_saved_plan(root, saved)
+        assert len(written) == 1 and not written[0].ok and "not a path inside the project" in written[0].reason, bad_path
+        assert outside.read_bytes() == outside_bytes
+
+    # Symlink inside project pointing outside is also rejected by resolve().is_relative_to(base.resolve())
+    link = root / "definitions" / "escape.sqlx"
+    try:
+        link.symlink_to(outside)
+    except OSError:
+        return
+    saved = {
+        "kind": sc.PLAN_KIND,
+        "version": sc.PLAN_VERSION,
+        "command": 'tags += "x"',
+        "files": [{"path": "definitions/escape.sqlx", "sha256": outside_sha, "sha256_after": outside_after}],
+    }
+    written, _ = sc.apply_saved_plan(root, saved)
+    assert len(written) == 1 and not written[0].ok and "not a path inside the project" in written[0].reason
+    assert outside.read_bytes() == outside_bytes

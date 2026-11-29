@@ -411,6 +411,27 @@ class DuckDBExecutor(Executor):
             raise ProfileError(f"DuckDB could not run the profile query: {str(exc).splitlines()[0]}") from None
 
 
+def _is_byte_cap_error(exc: BaseException) -> bool:
+    """True when ``exc`` reports a dry-run or BigQuery ``bytesBilledLimitExceeded`` byte-cap refusal."""
+
+    reason = str(getattr(exc, "reason", "") or "").casefold()
+    if reason == "bytesbilledlimitexceeded":
+        return True
+    errors = getattr(exc, "errors", None)
+    if isinstance(errors, Iterable) and not isinstance(errors, (str, bytes)):
+        for item in errors:
+            item_reason = item.get("reason") if isinstance(item, dict) else getattr(item, "reason", None)
+            if str(item_reason or "").casefold() == "bytesbilledlimitexceeded":
+                return True
+    text = str(exc).casefold()
+    return (
+        "bytesbilledlimitexceeded" in text
+        or "bytes billed" in text
+        or "maximumbytesbilled" in text
+        or bool(re.search(r"\bcap\b", text))
+    )
+
+
 class BigQueryExecutor(Executor):
     """Profile queries in the billing project, each dry-run first and capped in bytes billed.
 
@@ -427,7 +448,10 @@ class BigQueryExecutor(Executor):
             self.project = scope_queries._need_project(project)
         except scope_queries.QueryError as exc:
             raise ProfileError(str(exc)) from None
-        self.max_bytes = max_bytes if max_bytes is not None else scope_queries.get_settings().max_bytes_billed
+        cap = max_bytes if max_bytes is not None else scope_queries.get_settings().max_bytes_billed
+        if isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0:
+            raise ProfileError("max_bytes must be above 0")
+        self.max_bytes = cap
         self._estimated = 0
         self._billed = 0
         self._saw_estimate = self._saw_billed = False
@@ -467,7 +491,7 @@ class BigQueryExecutor(Executor):
         try:
             plan = scope_queries.dry_run(sql, None, project=self.project, max_bytes=self.max_bytes)
         except scope_queries.QueryError as exc:
-            if "cap" in str(exc):
+            if _is_byte_cap_error(exc):
                 raise ByteCapExceeded(str(exc)) from None
             raise ProfileError(str(exc)) from None
         if plan["estimated_bytes"] is not None:
@@ -483,7 +507,7 @@ class BigQueryExecutor(Executor):
         try:
             result = data_sources.RUNNERS["bigquery_sql"](source, self.project, self.max_bytes)
         except (scope_queries.QueryError, data_sources.DataSourceError) as exc:
-            if "cap" in str(exc):
+            if _is_byte_cap_error(exc):
                 raise ByteCapExceeded(str(exc)) from None
             raise ProfileError(str(exc)) from None
         if result.estimated_bytes is not None:
@@ -751,6 +775,8 @@ def profile_table(table: str, executor: Executor, *, include: Iterable[str] | No
                 try:
                     try:
                         row, count = stats(one)
+                    except ByteCapExceeded:
+                        raise
                     except ProfileError:
                         if not (dialect == "bigquery" and approximate):
                             raise

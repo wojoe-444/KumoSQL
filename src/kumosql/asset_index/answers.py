@@ -217,9 +217,10 @@ class Asker:
     def _principal_items(self, rows, *, role_note: bool = False) -> list[dict]:
         items: dict[tuple, dict] = {}
         for row in rows:
-            shown = self.principal(row["actor"] if "actor" in row.keys() else row["principal"], row["kind"] or "unknown")
+            raw = row["actor"] if "actor" in row.keys() else row["principal"]
+            shown = self.principal(raw, row["kind"] or "unknown")
             project = row["actor_project"] if "actor_project" in row.keys() else row["project"]
-            identity = (shown, project)
+            identity = (raw if self.mode == "hide" else shown, project)
             item = items.setdefault(identity, {"principal": shown, "project": project or None, "jobs": 0, "first": row["first"] or None,
                                                "last": row["last"] or None, "confidence": row["confidence"]})
             item["jobs"] += int(row["jobs"] or 0)
@@ -552,8 +553,14 @@ class Asker:
         answer.add_list("references", items[offset:], total=len(items), offset=offset, primary=True)
         for problem in problems:
             answer.unknown(*problem)
-        for row in self.index.rows("SELECT * FROM gaps WHERE what = 'references' ORDER BY scope LIMIT 3"):
+        gap_rows = self.index.rows(
+            "SELECT * FROM gaps WHERE what = 'references' "
+            "ORDER BY CASE WHEN scope = 'source' THEN 0 WHEN scope LIKE 'source:%' THEN 1 ELSE 2 END, scope"
+        )
+        for row in gap_rows[:3]:
             answer.unknown(f"references in {row['scope']}", row["reason"])
+        if len(gap_rows) > 3:
+            answer.unknown("more reference gaps", f"{len(gap_rows) - 3} more reference gap(s) in the index were omitted")
         scanned = self.index.rows("SELECT COUNT(*) FROM files WHERE scanned = 1")[0][0]
         answer.unknown("files outside the ingested folders", f"only the {scanned} text file(s) under the ingested projects and docs folders are searched; "
                        "BI workbooks are read for their data sources only")
