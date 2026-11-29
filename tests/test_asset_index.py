@@ -651,3 +651,62 @@ def test_codeowners_patterns_follow_last_match_wins(tmp_path):
     assert I.codeowners_match(entries, "definitions/marts/y.sqlx")[1] == ["@marts"]
     assert I.codeowners_match(entries, "definitions/marts/sub/y.sqlx")[1] == ["@eng"]
     assert I.codeowners_match(entries, "a/legacy/b.sql")[1] == ["@legacy"]
+
+
+def test_readers_and_writers_under_hide_count_distinct_principals_per_project(tmp_path):
+    rows = [
+        job(f"r{i}", f"2026-11-2{i}T10:00:00Z", project="acme-bi", user=f"reader{i}@acme.example",
+            reads=["acme-core.sales.orders"])
+        for i in range(1, 6)
+    ] + [
+        job(f"w{i}", f"2026-11-2{i}T11:00:00Z", project="acme-bi", user=f"writer{i}@acme.example",
+            reads=["acme-core.raw.orders_raw"], dest="acme-core.sales.orders", statement="CREATE_TABLE_AS_SELECT")
+        for i in range(1, 6)
+    ]
+    jobs_file = tmp_path / "jobs.jsonl"
+    jobs_file.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    index = AssetIndex.open(tmp_path / "index.sqlite")
+    I.ingest_jobs(index, jobs_file, covers=["acme-core", "acme-bi"])
+    asker = Asker(index, principals="hide", now=NOW)
+
+    readers_out = shown(asker.readers("acme-core.sales.orders"))
+    assert "readers" not in readers_out
+    assert readers_out["counts"]["observed_readers"] == 5
+    assert readers_out["by_project"] == [{"project": "acme-bi", "readers": 5, "jobs": 5}]
+    assert "@" not in json.dumps(readers_out)
+
+    writers_out = shown(asker.writers("acme-core.sales.orders"))
+    assert writers_out["counts"]["observed_writers"] == 5
+    assert len(writers_out["observed_writers"]) == 5
+    assert all("principal" not in w for w in writers_out["observed_writers"])
+    assert "@" not in json.dumps(writers_out)
+    index.close()
+
+
+def test_rescan_records_unreadable_and_too_large_overflow_and_keeps_source_gaps_first(tmp_path, monkeypatch):
+    from kumosql.asset_index.references import FileSeen, Walk
+
+    project = write_files(tmp_path / "project", DATAFORM)
+    index = AssetIndex.open(tmp_path / "index.sqlite")
+    I.ingest_dataform(index, project, git=False)
+
+    fake_walk = Walk(
+        files=[FileSeen("definitions/stg_orders.sqlx", 10, "abc", "sqlx", False, True)],
+        too_large=[f"aaa_big_{i:02d}.sql" for i in range(25)],
+        unreadable=["aaa_secret.sql"],
+        truncated=True,
+    )
+    monkeypatch.setattr(I, "walk_and_scan", lambda *a, **kw: fake_walk)
+    I.rescan_references(index)
+
+    gaps = {(g["scope"], g["what"]): g["reason"] for g in index.gaps()}
+    assert gaps[("file:aaa_secret.sql", "references")] == "could not be read, not scanned"
+    assert "5 more file(s) larger than 2 MB" in gaps[("source:too_large", "references")]
+    assert "more files or bytes" in gaps[("source", "references")]
+
+    out = shown(Asker(index, now=NOW).references("stg_orders"))
+    unknown_whats = [u["what"] for u in out["unknown"]]
+    assert unknown_whats[0] == "references in source"
+    assert unknown_whats[1] == "references in source:too_large"
+    assert any(u["what"] == "more reference gaps" for u in out["unknown"])
+    index.close()

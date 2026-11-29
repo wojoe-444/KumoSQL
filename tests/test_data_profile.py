@@ -561,3 +561,44 @@ def test_profile_json_has_no_nan_or_infinity(db):
     text = json.dumps(profile.to_json(), allow_nan=False)
     assert not re.search(r"NaN|Infinity", text)
     assert DataProfile.from_json(json.loads(text)).row_count == 3 and not profile.skipped
+
+
+@pytest.mark.parametrize("exc_factory", [
+    lambda: scope_queries._api_error(400, {"error": {"message": "Query exceeded limit for bytes billed: 10000000.",
+                                                     "errors": [{"reason": "bytesBilledLimitExceeded"}]}}),
+    lambda: scope_queries._api_error(400, {"error": {"message": "Custom limit error",
+                                                     "errors": [{"reason": "bytesBilledLimitExceeded"}]}}),
+    lambda: scope_queries.QueryError("Query exceeded limit for bytes billed: 10000000."),
+])
+def test_real_bigquery_bytes_billed_limit_exceeded_stops_without_retrying(db, monkeypatch, exc_factory):
+    fake = FakeBigQuery(db, monkeypatch, lambda sql: exc_factory())
+    with pytest.raises(ByteCapExceeded):
+        profile_table("proj.ds.orders", BigQueryExecutor(), approximate=True, now=NOW)
+    assert len(fake.sent) == 1  # never retried per-column after a real byte-cap refusal
+
+    # Also when an earlier non-cap chunk error splits to single columns, an approximate byte-cap failure is not retried exact.
+    calls = []
+
+    def fail_then_cap(sql):
+        calls.append(sql)
+        if "`id` AS" in sql and "`customer` AS" in sql:
+            return scope_queries.QueryError("BigQuery rejected the query: unsupported expression")
+        return exc_factory()
+
+    FakeBigQuery(db, monkeypatch, fail_then_cap)
+    with pytest.raises(ByteCapExceeded):
+        profile_table("proj.ds.orders", BigQueryExecutor(), approximate=True, now=NOW)
+    assert len(calls) == 2
+
+
+def test_max_bytes_must_be_positive(db, monkeypatch, tmp_path, capsys):
+    state.set_section("bigquery", {"billingProject": "bill-proj"})
+    for bad in (0, -1, -100):
+        with pytest.raises(ProfileError, match="above 0"):
+            BigQueryExecutor("bill-proj", bad)
+        assert data_profile_cli.main(["proj.ds.orders", "--project", "bill-proj", "--max-bytes", str(bad), "--no-save"]) == 2
+        assert "above 0" in capsys.readouterr().err
+    csv = tmp_path / "p.csv"
+    csv.write_text("a\n1\n", encoding="utf-8")
+    assert data_profile_cli.main(["--file", str(csv), "--max-bytes", "0", "--no-save"]) == 2
+    assert "above 0" in capsys.readouterr().err

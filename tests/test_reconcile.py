@@ -920,3 +920,28 @@ def test_every_generated_comparison_passes_the_sql_guards(db, monkeypatch, diale
     for sql in queries:
         assert sql_guard_problems(sql, dialect) == [], sql
         assert sql.count("FULL OUTER JOIN") == 1
+
+
+def test_bigquery_bytes_billed_limit_exceeded_exits_3_across_commands(db, monkeypatch, tmp_path, capsys):
+    err = scope_queries._api_error(400, {
+        "error": {"message": "Query exceeded limit for bytes billed: 50000000.", "errors": [{"reason": "bytesBilledLimitExceeded"}]}
+    })
+    FakeBigQuery(db, monkeypatch, fail=lambda sql: err)
+    args = ["--left", "proj.ds.orders_v1", "--right", "proj.ds.orders_v2", "--key", "order_id", "--project", "bill-proj"]
+    assert reconcile_cli.reconcile_main(args) == 3
+    assert "bytes billed" in capsys.readouterr().err
+    assert reconcile_cli.rules_main(["check", "--rules", rules_file(tmp_path, TESTS), *args]) == 3
+    assert reconcile_cli.key_check_main(["proj.ds.orders_v1", "--key", "order_id", "--project", "bill-proj"]) == 3
+
+
+def test_reconcile_rejects_non_positive_max_bytes(db, capsys):
+    state.set_section("bigquery", {"billingProject": "bill-proj"})
+    for bad in (0, -5):
+        with pytest.raises(ReconcileError, match="above 0"):
+            BigQueryExecutor("bill-proj", bad)
+        assert reconcile_cli.reconcile_main(["--left", "orders_v1", "--right", "orders_v2", "--key", "order_id",
+                                             "--duckdb", ":memory:", "--max-bytes", str(bad)]) == 2
+        assert "above 0" in capsys.readouterr().err
+        assert reconcile_cli.key_check_main(["orders_v1", "--key", "order_id", "--duckdb", ":memory:",
+                                             "--max-bytes", str(bad)]) == 2
+        assert "above 0" in capsys.readouterr().err

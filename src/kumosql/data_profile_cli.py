@@ -52,6 +52,8 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _executor(args, parser):
+    if args.max_bytes is not None and args.max_bytes <= 0:
+        raise ProfileError("--max-bytes must be above 0")
     if args.file and args.duckdb:
         parser.error("give --file or --duckdb, not both")
     if not args.file and not args.duckdb:

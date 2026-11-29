@@ -53,6 +53,10 @@ _POLL_SECONDS = 120
 class QueryError(ValueError):
     """A scope query could not be checked or run; the message says what to change."""
 
+    def __init__(self, message: str, *, reason: str = "") -> None:
+        super().__init__(message)
+        self.reason = reason
+
 
 def validate_query(sql: str) -> None:
     try:
@@ -150,7 +154,11 @@ def _get(url: str, headers: dict) -> tuple[int, dict]:
 
 def _api_error(status: int, payload: dict) -> QueryError:
     error = payload.get("error", {}) if isinstance(payload, dict) else {}
-    return QueryError(error.get("message") or f"BigQuery returned HTTP {status}")
+    errors = error.get("errors") if isinstance(error.get("errors"), list) else []
+    first = errors[0] if errors and isinstance(errors[0], dict) else {}
+    reason = str(first.get("reason") or error.get("status") or "")
+    message = error.get("message") or first.get("message") or f"BigQuery returned HTTP {status}"
+    return QueryError(message, reason=reason)
 
 
 def _need_project(project: str | None) -> str:

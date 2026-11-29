@@ -32,7 +32,7 @@ import difflib
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import stat
 import sys
@@ -587,12 +587,17 @@ class Command:
     def names_assertions(self) -> bool:
         """Whether the where clause names the ``assertion`` type, which lets assertion files be edited."""
 
-        def names(condition: Condition | None) -> bool:
+        def names(condition: Condition | None, negated: bool = False) -> bool:
             if condition is None:
                 return False
-            if condition.op in ("and", "or", "not"):
-                return any(names(part) for part in condition.parts)
-            return bool(condition.field and condition.field.special == "type" and "assertion" in condition.operands)
+            if condition.op == "not":
+                return names(condition.parts[0], not negated)
+            if condition.op in ("and", "or"):
+                return any(names(part, negated) for part in condition.parts)
+            if not (condition.field and condition.field.special == "type"):
+                return False
+            effective_negated = negated != (condition.op == "!=")
+            return (not effective_negated) and "assertion" in condition.operands
 
         return names(self.where)
 
@@ -1741,6 +1746,17 @@ def load_plan(path: Path | str) -> dict:
     return saved
 
 
+def _safe_relative_project_path(relative: object) -> bool:
+    if not isinstance(relative, str) or not relative:
+        return False
+    if "\\" in relative or ":" in relative or "\0" in relative or relative.startswith("/"):
+        return False
+    win = PureWindowsPath(relative)
+    if win.is_absolute() or win.drive:
+        return False
+    return not any(part in ("", ".", "..") for part in relative.split("/"))
+
+
 def apply_saved_plan(root: Path | str, saved: dict) -> tuple[list[Written], Command]:
     """Apply a plan saved by ``--plan``: each listed file must still have the sha256 it had when planned, and the
     command must still give the planned bytes; any other file is refused, and files not in the plan are not touched."""
@@ -1749,13 +1765,22 @@ def apply_saved_plan(root: Path | str, saved: dict) -> tuple[list[Written], Comm
 
     command = parse_command(saved["command"])
     base = extended_path(Path(root).resolve())
+    base_resolved = base.resolve()
     out = []
     for entry in saved.get("files", []):
-        relative = entry["path"]
-        if relative.startswith("/") or ".." in relative.split("/"):
-            out.append(Written(relative, False, "not a path inside the project"))
+        relative = entry.get("path")
+        if not _safe_relative_project_path(relative):
+            out.append(Written(str(relative), False, "not a path inside the project"))
             continue
         path = base / relative
+        try:
+            resolved = path.resolve()
+        except OSError:
+            out.append(Written(relative, False, "not a path inside the project"))
+            continue
+        if not resolved.is_relative_to(base_resolved) or resolved == base_resolved:
+            out.append(Written(relative, False, "not a path inside the project"))
+            continue
         try:
             data = path.read_bytes()
         except OSError as exc:

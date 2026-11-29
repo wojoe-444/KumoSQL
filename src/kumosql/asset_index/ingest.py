@@ -1075,6 +1075,9 @@ def rescan_references(index: AssetIndex) -> dict:
         index.db.execute("DELETE FROM files WHERE source = ?", (source["id"],))
         index.db.execute("DELETE FROM refs WHERE source = ? AND kind != 'workbook_relation'", (source["id"],))
         budget = [200_000_000]
+        too_large: list[str] = []
+        unreadable: list[str] = []
+        truncated = False
         for root in roots:
             prefix = "" if root == main else _prefix_for(root, main)
             walk = walk_and_scan(root, book, label_prefix=prefix, budget=budget)
@@ -1090,10 +1093,21 @@ def rescan_references(index: AssetIndex) -> dict:
             )
             totals["files"] += len(walk.files)
             totals["references"] += len(walk.references)
-            for label in walk.too_large[:20]:
-                index.add_gap(source["id"], f"file:{label}", "references", "larger than 2 MB, not scanned")
-            if walk.truncated:
-                index.add_gap(source["id"], "source", "references", "the folder has more files or bytes than one scan reads; later files were not scanned")
+            too_large.extend(walk.too_large)
+            unreadable.extend(walk.unreadable)
+            truncated = truncated or walk.truncated
+        for label in too_large[:20]:
+            index.add_gap(source["id"], f"file:{label}", "references", "larger than 2 MB, not scanned")
+        if len(too_large) > 20:
+            index.add_gap(source["id"], "source:too_large", "references",
+                          f"{len(too_large) - 20} more file(s) larger than 2 MB were not scanned")
+        for label in unreadable[:20]:
+            index.add_gap(source["id"], f"file:{label}", "references", "could not be read, not scanned")
+        if len(unreadable) > 20:
+            index.add_gap(source["id"], "source:unreadable", "references",
+                          f"{len(unreadable) - 20} more file(s) could not be read and were not scanned")
+        if truncated:
+            index.add_gap(source["id"], "source", "references", "the folder has more files or bytes than one scan reads; later files were not scanned")
     index.commit()
     return totals
 

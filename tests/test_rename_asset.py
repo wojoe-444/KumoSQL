@@ -466,3 +466,40 @@ def test_help_says_it_previews_by_default(capsys):
         main(["--help"])
     text = " ".join(capsys.readouterr().out.split())
     assert stop.value.code == 0 and "PREVIEW BY DEFAULT" in text and "Only --apply edits the project folder" in text
+
+
+def test_check_fails_when_root_is_missing_or_workbook_is_unreadable(tmp_path, capsys):
+    missing = tmp_path / "does_not_exist"
+    code, out, _ = run(capsys, "acme-core.sales.orders", "orders_v2", "--check", "--root", missing, "--json")
+    result = json.loads(out)
+    assert code == 1 and result["passed"] is False and result["check"] == "incomplete"
+    assert any("gone" in item["reason"] for item in result["not_searched"])
+    code, out, _ = run(capsys, "acme-core.sales.orders", "orders_v2", "--check", "--root", missing)
+    assert code == 1 and "CHECK FAILED" in out and "CHECK PASSED" not in out and "not searched" in out
+
+    repo = write_files(tmp_path / "repo", {"models/a.sql": "select * from `acme-core.sales.orders_v2`\n", "bad.twb": "not xml <<<"})
+    code, out, _ = run(capsys, "acme-core.sales.orders", "orders_v2", "--check", "--root", repo, "--json")
+    result = json.loads(out)
+    assert code == 1 and result["passed"] is False and result["check"] == "incomplete"
+    assert any("workbook not read" in item["reason"] for item in result["not_searched"])
+    code, out, _ = run(capsys, "acme-core.sales.orders", "orders_v2", "--check", "--root", repo)
+    assert code == 1 and "CHECK FAILED" in out and "CHECK PASSED" not in out
+
+
+def test_plan_prioritizes_source_gaps_and_renders_unknown_warnings(tmp_path, capsys):
+    index_path = build(tmp_path)
+    index = AssetIndex.open(index_path)
+    sid = index.sources()[0]["id"]
+    for i in range(25):
+        index.add_gap(sid, f"file:aaa_big_{i:02d}.sql", "references", "larger than 2 MB, not scanned")
+    index.add_gap(sid, "source", "references", "the folder has more files or bytes than one scan reads; later files were not scanned")
+    index.commit()
+    plan = make_plan(index, [("acme-core.sales.orders", "orders_v2")])
+    index.close()
+
+    whats = [item["what"] for item in plan["unknown"]]
+    assert whats[0] == "references in source"
+    assert any("more reference gap" in w for w in whats)
+
+    code, out, _ = run(capsys, "--index", index_path, "acme-core.sales.orders", "orders_v2", "--plan")
+    assert code == 0 and "unknown:" in out and "references in source" in out

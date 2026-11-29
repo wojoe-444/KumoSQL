@@ -126,3 +126,27 @@ def test_a_copy_of_the_index_is_read_where_it_is(tmp_path, index_file):
     server = mcp_server.AgentServer(Session(asset_index=copy))
     body, failed, _ = ask(server, "owner", table="stg_orders")
     assert not failed and body["owners"][0]["owner"] == "team-sales"
+
+
+def test_readers_hide_reports_distinct_reader_count_per_project(tmp_path):
+    from test_asset_index import job
+
+    rows = [
+        job(f"r{i}", f"2026-11-2{i}T10:00:00Z", project="acme-bi", user=f"reader{i}@acme.example",
+            reads=["acme-core.sales.orders"])
+        for i in range(1, 6)
+    ]
+    jobs_file = tmp_path / "jobs.jsonl"
+    jobs_file.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    path = tmp_path / "assets.sqlite"
+    index = AssetIndex.open(path)
+    I.ingest_jobs(index, jobs_file, covers=["acme-core", "acme-bi"])
+    index.close()
+
+    server = mcp_server.AgentServer(Session(asset_index=path))
+    hidden, failed, _ = ask(server, "readers", table="acme-core.sales.orders", principals="hide")
+    assert not failed
+    assert "readers" not in hidden
+    assert hidden["counts"]["observed_readers"] == 5
+    assert hidden["by_project"] == [{"project": "acme-bi", "readers": 5, "jobs": 5}]
+    assert "@" not in json.dumps(hidden)

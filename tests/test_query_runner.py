@@ -597,3 +597,46 @@ def test_default_output_goes_to_a_new_file_in_the_temp_folder(tmp_path, monkeypa
     path = Path(summary["output"])
     assert code == 0 and path.parent == tmp_path / "kumosql-results" and path.suffix == ".json"
     assert json.loads(path.read_text(encoding="utf-8"))["rows"] == [[1]]
+
+
+def test_summary_bytes_hard_cap_with_non_ascii_error_path_and_job_id(tmp_path, home):
+    summary = query_runner._base_summary("bigquery")
+    summary.update(
+        status="error",
+        exit_code=query_runner.EXIT_SQL,
+        error={"kind": "sql", "message": "東京é😀" * 100},
+        output="C:\\" + ("日本語フォルダ\\" * 25) + "result.json",
+        job_id="job_" + ("あ" * 100),
+    )
+    fitted = query_runner.fit(summary, 1000)
+    encoded_line = (fitted + "\n").encode("ascii")
+    assert len(encoded_line) <= 1000
+    parsed = json.loads(fitted)
+    assert parsed["summary_truncated"] is True and parsed["error"]["message"]
+
+    # End-to-end with non-ASCII output path and non-ASCII error message on a tight 1000-byte cap
+    out_dir = tmp_path / ("東京_" * 20)
+    out_dir.mkdir(parents=True)
+    out_file = out_dir / "résultat.json"
+
+    def post(url, headers, body):
+        if url.endswith("dryRun=true") or "dryRun" in url:
+            return 200, {"totalBytesProcessed": "100", "schema": {"fields": [{"name": "x", "type": "INT64"}]},
+                         "statementType": "SELECT"}
+        return 400, {"error": {"message": "エラー: " + ("東京é" * 120), "errors": [{"reason": "invalidQuery"}]}}
+
+    stdout = io.BytesIO()
+    code = run(
+        ["run", "-", "--project", "p", "-o", str(out_file), "--summary-bytes", "1000"],
+        stdin=io.BytesIO(b"SELECT 1 AS x"),
+        stdout=stdout,
+        stderr=io.BytesIO(),
+        bigquery=lambda project, *, location, max_bytes, timeout: BigQueryRunner(
+            project, location=location, max_bytes=max_bytes, timeout=timeout,
+            post=post, get=lambda u, h: (200, {}), token=lambda: "tok",
+        ),
+    )
+    assert code == query_runner.EXIT_SQL
+    raw_line = stdout.getvalue()
+    assert len(raw_line) <= 1000
+    assert json.loads(raw_line)["summary_truncated"] is True
